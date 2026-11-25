@@ -1,0 +1,39 @@
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Credentials and authentication
+.env
+.env.*
+credentials/
+secrets/
+auth/
+storage_state.json
+service_account.json
+
+# Confidential company data
+data/
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+*.parquet
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated reports and logs
+logs/
+output/
+
+# Frontend environment
+node_modules/
+.next/
+
+# Operating system files
+Thumbs.db
+.DS_Store
