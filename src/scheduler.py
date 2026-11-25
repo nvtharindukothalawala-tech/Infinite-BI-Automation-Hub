@@ -266,6 +266,40 @@ def run_scheduler(execute=False):
             "Batch processing: SUCCESSFUL"
         )
 
+        # Register the validated report and launch
+        # a non-blocking readiness notification.
+        try:
+
+            from src.scheduler_delivery import process_delivery
+
+            delivery_result = process_delivery(
+                report_date=report_date,
+                show=True,
+            )
+
+            logger.info(
+                "Delivery key: %s",
+                delivery_result["delivery_key"],
+            )
+
+            logger.info(
+                "Delivery status: %s",
+                delivery_result["delivery_status"],
+            )
+
+            logger.info(
+                "Notification status: %s",
+                delivery_result["notification_status"],
+            )
+
+        except Exception:
+
+            logger.exception(
+                "Delivery integration failed. "
+                "Completed batch remains successful."
+            )
+
+
         logger.info(
             "Review batch output for cleanup status"
         )
