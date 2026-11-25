@@ -1,4 +1,4 @@
-﻿"""Process incoming SOP dumps into validated local reports."""
+"""Process incoming SOP dumps into validated local reports."""
 
 import argparse
 import json
@@ -17,6 +17,11 @@ from src.dump_detector import (
 )
 
 from src.dump_validator import validate_dump_pair
+
+from src.batch_ready import (
+    READY_FILENAME,
+    validate_confirmation,
+)
 
 from src.database import (
     connect_database,
@@ -121,6 +126,7 @@ def process_batch(
     incoming_dir=INCOMING_DIR,
     archive_dir=ARCHIVE_DIR,
     keep_incoming=False,
+    require_confirmation=False,
 ):
 
     detected = scan_incoming(incoming_dir)
@@ -128,6 +134,27 @@ def process_batch(
     sales_path, returns_path = select_dump_pair(
         detected
     )
+
+    confirmation = None
+    confirmation_hash = None
+
+    marker = Path(incoming_dir) / READY_FILENAME
+
+    if require_confirmation:
+
+        confirmation_hash = file_hash(marker)
+
+        confirmation = validate_confirmation(
+            incoming_dir,
+            (sales_path, returns_path),
+            report_date,
+        )
+
+        if file_hash(marker) != confirmation_hash:
+
+            raise BatchProcessingError(
+                "Confirmation changed during validation."
+            )
 
     with closing(connect_database()) as conn:
 
@@ -137,6 +164,20 @@ def process_batch(
             report_date,
             conn,
         )
+
+    if confirmation is not None:
+
+        for kind in ("sales", "returns"):
+
+            expected = confirmation["files"][kind]["sha256"]
+
+            actual = validation[f"{kind}_sha256"]
+
+            if actual != expected:
+
+                raise BatchProcessingError(
+                    f"{kind}: confirmed fingerprint mismatch."
+                )
 
     batch_dir = create_batch_directory(
         archive_dir,
@@ -157,6 +198,10 @@ def process_batch(
             "returns": returns_path.name,
         },
         "validation": validation,
+        "confirmation_required": require_confirmation,
+        "batch_confirmation": confirmation,
+        "confirmation_sha256": confirmation_hash,
+        "confirmation_cleanup": "NOT_REQUIRED",
         "run_id": None,
         "database_status": None,
         "reports": [],
@@ -191,6 +236,16 @@ def process_batch(
 
         print("Original files archived: PASSED")
         print("File integrity: PASSED")
+
+        if confirmation is not None:
+
+            copy_verified(
+                marker,
+                batch_dir / READY_FILENAME,
+                confirmation_hash,
+            )
+
+            print("Batch confirmation archive: PASSED")
 
         result = load_database(
             sales_path=archived_sales,
@@ -349,7 +404,50 @@ def process_batch(
 
     save_manifest(manifest_path, manifest)
 
+    if confirmation is not None:
+
+        if keep_incoming:
+
+            manifest["confirmation_cleanup"] = "RETAINED"
+
+        elif manifest["incoming_cleanup"] != "COMPLETED":
+
+            manifest["confirmation_cleanup"] = "REVIEW_REQUIRED"
+
+        else:
+
+            try:
+
+                if (
+                    marker.is_file()
+                    and file_hash(marker) == confirmation_hash
+                ):
+
+                    marker.unlink()
+
+                    manifest["confirmation_cleanup"] = "COMPLETED"
+
+                else:
+
+                    manifest["confirmation_cleanup"] = "REVIEW_REQUIRED"
+
+            except OSError:
+
+                manifest["confirmation_cleanup"] = "REVIEW_REQUIRED"
+
+        save_manifest(manifest_path, manifest)
+
     print("\n=== AUTOMATED BATCH SUMMARY ===")
+
+    print(
+        "Confirmation required:",
+        require_confirmation,
+    )
+
+    print(
+        "Confirmation cleanup:",
+        manifest["confirmation_cleanup"],
+    )
 
     print("Batch ID:", manifest["batch_id"])
     print("Snapshot ID:", run_id)
@@ -399,6 +497,12 @@ def main():
         action="store_true",
     )
 
+    parser.add_argument(
+        "--require-confirmation",
+        action="store_true",
+        help="Require a confirmed incoming batch.",
+    )
+
     args = parser.parse_args()
 
     LOCK_PATH.parent.mkdir(
@@ -429,6 +533,7 @@ def main():
         process_batch(
             args.date,
             keep_incoming=args.keep_incoming,
+            require_confirmation=args.require_confirmation,
         )
 
     finally:
