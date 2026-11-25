@@ -13,3 +13,4 @@ tzdata==2026.6
 google-api-python-client==2.202.0
 google-auth==2.63.1
 requests==2.34.2
+Pillow==13.0.0

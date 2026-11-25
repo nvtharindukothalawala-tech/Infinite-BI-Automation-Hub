@@ -1,10 +1,11 @@
-﻿"""Date-specific management revenue calculation."""
+"""Date-specific management revenue calculation."""
 
 from contextlib import closing
 from datetime import date, timedelta
 import argparse
 
 from src.database import connect_database, file_hash
+from src.report_metadata import build_report_metadata
 
 from src.mapping import (
     CONFIG_PATH,
@@ -382,7 +383,14 @@ def build_daily_comparison(
             "Mapping configuration changed."
         )
 
+    metadata = build_report_metadata(
+        connection,
+        run_id,
+        today_date.isoformat(),
+    )
+
     return {
+        "metadata": metadata,
         "run_id": run_id,
         "today_date": today_date.isoformat(),
         "yesterday_date": yesterday_date.isoformat(),

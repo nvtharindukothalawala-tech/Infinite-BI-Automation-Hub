@@ -1,8 +1,10 @@
-﻿"""Google Sheets integration for daily management reporting."""
+"""Google Sheets integration for daily management reporting."""
 
 import argparse
 import os
 import re
+from datetime import datetime
+from src.report_metadata import LOCAL_TIMEZONE
 
 import google.auth
 from googleapiclient.discovery import build
@@ -260,7 +262,7 @@ def build_format_requests(sheet_id):
 
     # Column widths in pixels.
     for column, width in enumerate(
-        [35, 260, 155, 155, 155]
+        [35, 340, 155, 155, 155]
     ):
 
         requests.append({
@@ -393,7 +395,9 @@ def publish_demo():
         report,
         config,
         labels,
-        "FICTIONAL TEST DATA",
+        "TEST | " + datetime.now(
+            LOCAL_TIMEZONE
+        ).strftime("%Y-%m-%d %I:%M:%S %p"),
     )
 
     service = get_service()

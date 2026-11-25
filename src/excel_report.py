@@ -1,4 +1,4 @@
-﻿"""Generate daily Excel management comparison reports."""
+"""Generate daily Excel management comparison reports."""
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -285,8 +285,14 @@ def write_excel_report(
                     '#,##0.00;[Red]-#,##0.00;0.00'
                 )
 
+            timestamp = report["metadata"]
+
+            generated_time = (
+                timestamp["generated_local"].split(" ", 1)[1]
+            )
+
             ws[config["timestamp_cell"]] = (
-                f"TEST - {report['today_date']}"
+                f"TEST {report['today_date']} | {generated_time}"
             )
 
             ws["C1"] = "Today's Revenue"
@@ -309,6 +315,10 @@ def write_excel_report(
 
                 for cell in row:
                     cell.value = None
+
+            ws.column_dimensions["B"].width = max(
+                ws.column_dimensions["B"].width, 42
+            )
 
             ws.print_area = config["report_range"]
 
@@ -335,17 +345,24 @@ def write_excel_report(
                     "Sales Amount minus Sale Amount"
                 ),
                 "Comparison mode": report["comparison_mode"],
+                "Generated local": timestamp["generated_local"],
+                "Generated UTC": timestamp["generated_utc"],
+                "Timezone": timestamp["timezone"],
                 "Latest recorded sale": (
-                    report["latest_sale"]
+                    timestamp["latest_sale_local"]
                 ),
                 "Latest recorded return date": (
-                    report["latest_return_date"]
+                    timestamp["latest_return_date"]
+                ),
+                "Snapshot imported": (
+                    timestamp["snapshot_loaded_local"]
+                ),
+                "SOP export captured at": (
+                    timestamp["export_captured_at"]
+                    or "Not recorded"
                 ),
                 "Export completeness": "NOT VERIFIED",
                 "Business approval": report["approval_status"],
-                "Generated UTC": datetime.now(
-                    timezone.utc
-                ).isoformat(),
             }
 
             for key, value in entries.items():
@@ -399,24 +416,6 @@ def generate_reports(run_id, report_date):
             report_date,
         )
 
-        report["latest_sale"] = conn.execute(
-            """
-            SELECT MAX(transaction_at)
-            FROM fact_sales
-            WHERE run_id = ?
-            AND date_id = ?
-            """,
-            (run_id, report_date),
-        ).fetchone()[0]
-
-        report["latest_return_date"] = conn.execute(
-            """
-            SELECT MAX(date_id)
-            FROM fact_returns
-            WHERE run_id = ?
-            """,
-            (run_id,),
-        ).fetchone()[0]
 
     if not report["reconciled"]:
 
