@@ -51,3 +51,6 @@ src/generate_mapping.py
 *.sqlite3-wal
 *.sqlite3-shm
 config/excel_report.json
+application_default_credentials.json
+*service-account*.json
+*service_account*.json
