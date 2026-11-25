@@ -37,3 +37,7 @@ node_modules/
 # Operating system files
 Thumbs.db
 .DS_Store
+
+# Internal business mapping configuration
+config/business_mapping.json
+src/generate_mapping.py
