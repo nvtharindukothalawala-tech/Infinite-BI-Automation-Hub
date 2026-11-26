@@ -578,11 +578,233 @@ def test_confirmation_does_not_enable_processing(
         "true",
     )
 
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "false",
+    )
+
     session_id = upload(client).json()["session_id"]
 
     response = client.post(
         f"/api/imports/{session_id}/process",
         headers=HEADERS,
+        json={
+            "validation_id": "0" * 32,
+            "report_date": REPORT_DATE,
+        },
     )
 
     assert response.status_code == 403
+
+
+def test_execution_api_success(client, monkeypatch):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    calls = []
+
+    def fake_execution(**kwargs):
+
+        calls.append(kwargs)
+
+        return {
+            "status": "COMPLETED",
+            "run_id": 1,
+            "report_count": 3,
+            "distribution_enabled": False,
+        }
+
+    monkeypatch.setattr(
+        import_router,
+        "execute_import",
+        fake_execution,
+    )
+
+    session_id = upload(client).json()["session_id"]
+
+    response = client.post(
+        f"/api/imports/{session_id}/process",
+        headers=HEADERS,
+        json={
+            "validation_id": "a" * 32,
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 200
+
+    assert response.json()["execution"]["status"] == "COMPLETED"
+
+    assert response.json()["distribution_enabled"] is False
+
+    assert calls == [{
+        "session_id": session_id,
+        "validation_id": "a" * 32,
+        "report_date": REPORT_DATE,
+    }]
+
+
+def test_execution_api_requires_authentication(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    response = client.post(
+        "/api/imports/" + "a" * 32 + "/process",
+        json={
+            "validation_id": "b" * 32,
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 401
+
+
+def test_execution_requires_confirmation_feature(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "false",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    response = client.post(
+        "/api/imports/" + "a" * 32 + "/process",
+        headers=HEADERS,
+        json={
+            "validation_id": "b" * 32,
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 403
+
+
+def test_execution_api_rejects_invalid_identity(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    response = client.post(
+        "/api/imports/" + "a" * 32 + "/process",
+        headers=HEADERS,
+        json={
+            "validation_id": "invalid",
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_execution_api_handles_processing_lock(
+    client,
+    monkeypatch,
+):
+
+    from src.processing_lock import ProcessingLockError
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    def blocked(**kwargs):
+
+        raise ProcessingLockError("Synthetic lock")
+
+    monkeypatch.setattr(
+        import_router,
+        "execute_import",
+        blocked,
+    )
+
+    response = client.post(
+        "/api/imports/" + "a" * 32 + "/process",
+        headers=HEADERS,
+        json={
+            "validation_id": "b" * 32,
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 409
+
+
+def test_execution_api_handles_failure(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "true",
+    )
+
+    def fail(**kwargs):
+
+        raise RuntimeError("Synthetic confidential error")
+
+    monkeypatch.setattr(
+        import_router,
+        "execute_import",
+        fail,
+    )
+
+    response = client.post(
+        "/api/imports/" + "a" * 32 + "/process",
+        headers=HEADERS,
+        json={
+            "validation_id": "b" * 32,
+            "report_date": REPORT_DATE,
+        },
+    )
+
+    assert response.status_code == 500
+
+    assert "Synthetic confidential error" not in response.text

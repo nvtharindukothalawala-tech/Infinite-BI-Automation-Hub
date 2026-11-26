@@ -73,6 +73,25 @@ class ConfirmationRequest(BaseModel):
     confirmed: StrictBool
 
 
+# Controlled import execution integration
+
+from src.import_execution import (
+    execute_import,
+    ImportExecutionError,
+)
+
+from src.processing_lock import ProcessingLockError
+
+
+class ExecutionRequest(BaseModel):
+
+    validation_id: str = Field(
+        pattern=r"^[a-f0-9]{32}$"
+    )
+
+    report_date: date
+
+
 def public_session(metadata):
 
     return {
@@ -365,9 +384,57 @@ def confirm_session(
 
 
 @router.post("/{session_id}/process")
-def process_session(session_id: str):
+def process_session(
+    session_id: str,
+    payload: ExecutionRequest,
+):
+    if (
+        os.environ.get(
+            "INFINITE_IMPORT_EXECUTION_ENABLED"
+        ) != "true"
+        or os.environ.get(
+            "INFINITE_IMPORT_CONFIRM_ENABLED"
+        ) != "true"
+    ):
 
-    raise HTTPException(
-        status_code=403,
-        detail="Import processing is not enabled yet.",
-    )
+        raise HTTPException(
+            status_code=403,
+            detail="Import execution is disabled.",
+        )
+
+    try:
+
+        result = execute_import(
+            session_id=session_id,
+            validation_id=payload.validation_id,
+            report_date=payload.report_date.isoformat(),
+        )
+
+        return {
+            "session_id": session_id,
+            "execution": result,
+            "distribution_enabled": False,
+        }
+
+    except (
+        ImportStorageError,
+        ImportConfirmationError,
+        ImportExecutionError,
+        ProcessingLockError,
+    ):
+
+        raise HTTPException(
+            status_code=409,
+            detail="Execution blocked. Review session status.",
+        ) from None
+
+    except Exception:
+
+        logger.error(
+            "Import execution failed. Review local batch records."
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Report generation failed. Review batch history before retrying.",
+        ) from None
