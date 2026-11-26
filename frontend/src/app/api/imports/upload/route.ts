@@ -1,4 +1,4 @@
-﻿import "server-only";
+import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
@@ -24,6 +24,8 @@ const periodSchema = z.object({
 
 const validationSchema = z.object({
   session_id: z.string().regex(/^[a-f0-9]{32}$/),
+  validation_id: z.string().regex(/^[a-f0-9]{32}$/),
+  validated_at_utc: z.string().min(1),
   processing_enabled: z.literal(false),
   validation: z.object({
     report_date: z.iso.date(),

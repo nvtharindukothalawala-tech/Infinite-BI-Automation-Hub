@@ -1,6 +1,10 @@
-﻿"use client";
+"use client";
 
 import { useState } from "react";
+
+import {
+  ImportExecutionPanel,
+} from "./import-execution-panel";
 
 import {
   UploadCloud,
@@ -52,6 +56,8 @@ export function ImportWorkspace({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [sessionId, setSessionId] = useState("");
+  const [validationId, setValidationId] = useState("");
+  const [executing, setExecuting] = useState(false);
 
   const [result, setResult] =
     useState<ValidationResult | null>(null);
@@ -59,6 +65,7 @@ export function ImportWorkspace({
   function resetValidation() {
     setResult(null);
     setSessionId("");
+    setValidationId("");
     setError("");
   }
 
@@ -67,7 +74,7 @@ export function ImportWorkspace({
     file: File | null,
   ) {
 
-    if (busy) return;
+    if (busy || executing) return;
 
     resetValidation();
 
@@ -97,7 +104,7 @@ export function ImportWorkspace({
 
   async function uploadAndValidate() {
 
-    if (busy || !files.sales || !files.returns) return;
+    if (busy || executing || !files.sales || !files.returns) return;
 
     if (!reportDate || reportDate > initialDate) {
       setError("Select a valid reporting date.");
@@ -135,6 +142,7 @@ export function ImportWorkspace({
       }
 
       setSessionId(data.session_id);
+      setValidationId(data.validation_id);
       setResult(data.validation);
 
     } catch (failure) {
@@ -190,7 +198,9 @@ export function ImportWorkspace({
           ],
           [
             "Import Status",
-            busy
+            executing
+              ? "Processing reports"
+              : busy
               ? "Validating"
               : result?.status.replaceAll("_", " ")
                 ?? "Waiting for upload",
@@ -229,7 +239,7 @@ export function ImportWorkspace({
             type="date"
             value={reportDate}
             max={initialDate}
-            disabled={busy}
+            disabled={busy || executing}
             onChange={event => {
               resetValidation();
               setReportDate(event.target.value);
@@ -274,7 +284,7 @@ export function ImportWorkspace({
                 id={`${kind}-file`}
                 type="file"
                 accept=".xlsx"
-                disabled={busy}
+                disabled={busy || executing}
                 onChange={event => {
                   selectFile(kind, event.target.files?.[0] ?? null);
                   event.target.value = "";
@@ -289,7 +299,7 @@ export function ImportWorkspace({
               {files[kind] && (
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || executing}
                   onClick={() => selectFile(kind, null)}
                   className="mt-4 text-sm font-medium text-red-600 disabled:opacity-50"
                 >
@@ -314,7 +324,7 @@ export function ImportWorkspace({
 
         <button
           type="button"
-          disabled={!ready || busy || result !== null}
+          disabled={!ready || busy || executing || result !== null}
           onClick={uploadAndValidate}
           className="flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-3 font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
         >
@@ -436,12 +446,19 @@ export function ImportWorkspace({
             Import session: {sessionId}
           </p>
 
-          <button
-            disabled
-            className="w-full cursor-not-allowed rounded-lg bg-slate-200 px-5 py-3 text-slate-500"
-          >
-            Confirm &amp; Generate Reports - Pending Integration
-          </button>
+          <ImportExecutionPanel
+            key={`${sessionId}-${validationId}`}
+            sessionId={sessionId}
+            validationId={validationId}
+            reportDate={result.report_date}
+            eligible={
+              result.status === "VALIDATED" &&
+              result.financial_reconciliation &&
+              result.mapping_issues.length === 0 &&
+              Boolean(validationId)
+            }
+            onBusyChange={setExecuting}
+          />
 
         </section>
       )}
@@ -456,8 +473,8 @@ export function ImportWorkspace({
           </p>
 
           <p className="mt-1 text-sm text-amber-800">
-            Validation only. Database processing and
-            automatic distribution remain disabled.
+            Report execution requires local operator authorization.
+            Automatic distribution remains disabled.
           </p>
         </div>
 
