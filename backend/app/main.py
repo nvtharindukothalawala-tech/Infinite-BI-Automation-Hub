@@ -26,6 +26,7 @@ from backend.app.routers import (
     reports,
     deliveries,
     batches,
+    imports,
 )
 
 
@@ -139,6 +140,7 @@ protected_routers = (
     reports.router,
     deliveries.router,
     batches.router,
+    imports.router,
 )
 
 
