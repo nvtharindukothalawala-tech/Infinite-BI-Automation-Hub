@@ -1,6 +1,9 @@
-﻿import "server-only";
+import "server-only";
 
-import { timingSafeEqual } from "node:crypto";
+import {
+  COOKIE_NAME,
+  verifyOperatorSession,
+} from "@/lib/security/operator-session";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 
@@ -14,7 +17,6 @@ const requestSchema = z.object({
   validation_id: identity,
   report_date: z.iso.date(),
   confirmed: z.literal(true),
-  operator_code: z.string().min(12).max(128),
 }).strict();
 
 const confirmationSchema = z.object({
@@ -62,17 +64,6 @@ function fail(message: string, status: number) {
   );
 }
 
-function matchesSecret(
-  supplied: string,
-  expected: string,
-): boolean {
-  const a = Buffer.from(supplied);
-  const b = Buffer.from(expected);
-
-  return a.length === b.length &&
-    timingSafeEqual(a, b);
-}
-
 export async function POST(request: NextRequest) {
 
   if (
@@ -92,11 +83,9 @@ export async function POST(request: NextRequest) {
   }
 
   const token = process.env.INFINITE_IMPORT_DEV_TOKEN;
-  const operatorCode = process.env.INFINITE_IMPORT_OPERATOR_CODE;
 
   if (
-    !token || token.length < 32 ||
-    !operatorCode || operatorCode.length < 12
+    !token || token.length < 32
   ) {
     return fail("Execution authorization unavailable.", 503);
   }
@@ -150,8 +139,10 @@ export async function POST(request: NextRequest) {
     return fail("Invalid execution request.", 422);
   }
 
-  if (!matchesSecret(input.operator_code, operatorCode)) {
-    return fail("Invalid operator access code.", 401);
+  if (!verifyOperatorSession(
+    request.cookies.get(COOKIE_NAME)?.value,
+  )) {
+    return fail("Operator session expired or unauthorized.", 401);
   }
 
   const today = new Intl.DateTimeFormat("en-CA", {
