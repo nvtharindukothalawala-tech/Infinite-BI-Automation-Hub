@@ -105,3 +105,33 @@ HTTPS deployment and operational approval remain pending.
 
 Batch execution, report distribution and automatic
 WhatsApp sending remain disabled through the dashboard.
+
+## Supervisor Installation and Startup
+
+See the [Supervisor Installation Guide](docs/SUPERVISOR_SETUP.md) for installation and configuration instructions.
+
+### One-Command Startup
+
+Run from the project root:
+
+    .\scripts\start_system.ps1
+
+Dashboard: http://127.0.0.1:3000
+
+The system remains restricted to authorized local evaluation.
+Batch execution and automatic report distribution remain disabled.
+
+## Final Project Documentation
+
+- [System Architecture](docs/ARCHITECTURE.md)
+- [Backend Technical Guide](docs/FASTAPI_BACKEND.md)
+- [Frontend Technical Guide](docs/NEXTJS_FRONTEND.md)
+- [WhatsApp Delivery Architecture](docs/WHATSAPP_DELIVERY.md)
+- [Supervisor Installation Guide](docs/SUPERVISOR_SETUP.md)
+- [Dashboard User Handbook](docs/USER_HANDBOOK.md)
+- [Testing and Security](docs/TESTING_AND_SECURITY.md)
+- [Final Project Handover](docs/PROJECT_HANDOVER.md)
+
+Current release scope: Restricted local evaluation.
+
+Production deployment and operational distribution require separate company approval.
