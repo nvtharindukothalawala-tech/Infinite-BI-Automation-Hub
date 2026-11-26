@@ -549,47 +549,61 @@ def start():
     webbrowser.open(FRONTEND_URL)
 
 
+
 def stop():
 
-    if BATCH_LOCK.exists():
+    # Import the same exclusive lock used by report execution.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+
+    from src.processing_lock import (
+        processing_lock,
+        ProcessingLockError,
+    )
+
+    try:
+
+        with processing_lock(BATCH_LOCK):
+
+            records = read_state()
+
+            if records:
+
+                # Stop frontend before backend.
+                for name in ("frontend", "backend"):
+
+                    if name not in records:
+                        continue
+
+                    stop_owned(records[name])
+
+                    del records[name]
+
+                    save_state(records)
+
+                    log(f"{name}: stopped")
+
+                STATE_FILE.unlink(missing_ok=True)
+
+                message = (
+                    "Infinite BI has been stopped successfully."
+                )
+
+            else:
+
+                message = (
+                    "No launcher-owned application is running."
+                )
+
+    except ProcessingLockError:
 
         raise RuntimeError(
             "Report processing is active or requires review. "
-            "Shutdown blocked."
-        )
+            "Shutdown blocked. "
+            "Please complete the reporting operation first."
+        ) from None
 
-    records = read_state()
-
-    if not records:
-
-        notify("No launcher-owned application is running.")
-
-        return
-
-    # Stop frontend before backend.
-
-    for name in ("frontend", "backend"):
-
-        if name not in records:
-            continue
-
-        if BATCH_LOCK.exists():
-
-            raise RuntimeError(
-                "Report processing lock detected."
-            )
-
-        stop_owned(records[name])
-
-        del records[name]
-
-        save_state(records)
-
-        log(f"{name}: stopped")
-
-    STATE_FILE.unlink(missing_ok=True)
-
-    notify("Infinite BI has been stopped successfully.")
+    notify(message)
 
 
 def main():
