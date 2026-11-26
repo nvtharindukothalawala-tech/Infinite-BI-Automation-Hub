@@ -219,12 +219,12 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 22
+    assert len(operations) == 27
 
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 20
+    ) == 25
 
     for path, _, operation in operations:
 
