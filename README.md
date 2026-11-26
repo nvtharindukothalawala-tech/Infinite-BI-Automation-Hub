@@ -1,4 +1,4 @@
-﻿# Infinite BI & Automation Hub
+# Infinite BI & Automation Hub
 
 ## Project Overview
 
@@ -62,3 +62,46 @@ notification system for Infinite Business Ventures.
 
 Project initialization in progress.
 Production integration has not started.
+
+## Next.js Management Dashboard
+
+The project includes a responsive management dashboard
+built using Next.js, TypeScript, Tailwind CSS and FastAPI.
+
+| Module | Implementation status |
+|---|---|
+| Management Overview | Implemented |
+| Revenue Analytics | Implemented |
+| Brand Performance | Implemented |
+| Business Groups | Implemented |
+| Report Center | Implemented |
+| Delivery Center | Implemented |
+| Batch Management | Implemented |
+| System Monitoring | Implemented |
+
+### Recorded Validation Results
+
+| Test suite | Passed | Failed |
+|---|---:|---:|
+| Backend regression | 387 | 0 |
+| Frontend integration and security | 51 | 0 |
+| Manual functional acceptance | 85 | 0 |
+
+The frontend integration and security suite passed
+in both development and production modes.
+
+### Frontend Documentation
+
+See [Next.js Frontend Documentation](docs/NEXTJS_FRONTEND.md)
+for architecture, installation, configuration,
+testing and operational limitations.
+
+### Deployment Status
+
+Restricted local evaluation only.
+
+Individual user authentication, role-based authorization,
+HTTPS deployment and operational approval remain pending.
+
+Batch execution, report distribution and automatic
+WhatsApp sending remain disabled through the dashboard.

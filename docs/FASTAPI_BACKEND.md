@@ -1,4 +1,4 @@
-﻿# Infinite BI & Automation Hub
+# Infinite BI & Automation Hub
 
 ## FastAPI Backend Documentation
 
@@ -67,6 +67,7 @@ server-side integration.
 | GET | /api/snapshots | Yes |
 | GET | /api/snapshots/latest | Yes |
 | GET | /api/snapshots/{run_id} | Yes |
+| GET | /api/snapshots/{run_id}/dates | Yes |
 | GET | /api/revenue/daily | Yes |
 | GET | /api/revenue/brands | Yes |
 | GET | /api/revenue/groups | Yes |

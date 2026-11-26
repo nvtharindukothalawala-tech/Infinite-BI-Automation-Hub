@@ -1,4 +1,4 @@
-﻿"""Regression tests for local API security."""
+"""Regression tests for local API security."""
 
 import secrets
 
@@ -14,6 +14,7 @@ PROTECTED_ENDPOINTS = [
     "/api/snapshots",
     "/api/snapshots/latest",
     "/api/snapshots/1",
+    "/api/snapshots/1/dates",
     "/api/revenue/daily?run_id=1&report_date=2026-01-01",
     "/api/revenue/brands?run_id=1&report_date=2026-01-01",
     "/api/revenue/groups?run_id=1&report_date=2026-01-01",
@@ -218,12 +219,12 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 21
+    assert len(operations) == 22
 
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 19
+    ) == 20
 
     for path, _, operation in operations:
 
