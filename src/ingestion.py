@@ -1,4 +1,4 @@
-﻿"""Sales and returns ingestion module."""
+"""Sales and returns ingestion module."""
 
 from pathlib import Path
 
@@ -174,7 +174,9 @@ def validate_schema(
 
 
 def load_sales(path: Path = RAW_DIR / "sales.xlsx") -> pd.DataFrame:
-    """Read sales and remove unnecessary VAT fields."""
+    '''Read sales, validate schema and remove verified summary rows.'''
+
+    from src.import_preparation import prepare_sales_rows
 
     dataframe = read_excel_dump(path)
 
@@ -183,11 +185,15 @@ def load_sales(path: Path = RAW_DIR / "sales.xlsx") -> pd.DataFrame:
         errors="ignore",
     )
 
-    return validate_schema(
+    dataframe = validate_schema(
         dataframe,
         SALES_COLUMNS,
         "Sales",
     )
+
+    prepared, removed = prepare_sales_rows(dataframe)
+
+    return prepared
 
 
 def load_returns(
