@@ -1,4 +1,4 @@
-﻿"""Protected Data Import Center endpoints."""
+"""Protected Data Import Center endpoints."""
 
 import logging
 
@@ -30,6 +30,19 @@ from src.import_storage import (
 
 from src.import_validation import validate_import
 
+# Persistent import confirmation integration
+
+import os
+
+from pydantic import StrictBool, Field
+
+from src.import_confirmation import (
+    persist_validation,
+    confirm_import,
+    ImportConfirmationError,
+)
+
+
 
 router = APIRouter(
     prefix="/imports",
@@ -47,6 +60,17 @@ MAX_REQUEST_BYTES = (
 class ValidationRequest(BaseModel):
 
     report_date: date
+
+
+class ConfirmationRequest(BaseModel):
+
+    validation_id: str = Field(
+        pattern=r"^[a-f0-9]{32}$"
+    )
+
+    report_date: date
+
+    confirmed: StrictBool
 
 
 def public_session(metadata):
@@ -252,44 +276,26 @@ def validate_session(
     session_id: str,
     payload: ValidationRequest,
 ):
-
     try:
 
-        metadata = load_session(session_id)
-
-        directory = get_session_directory(
-            session_id
-        )
-
-        result = validate_import(
-            directory / "sales.xlsx",
-            directory / "returns.xlsx",
+        record = persist_validation(
+            session_id,
             payload.report_date.isoformat(),
         )
 
-        for kind in ("sales", "returns"):
-
-            expected = metadata["files"][kind]["sha256"]
-
-            if result["fingerprints"][kind] != expected:
-
-                raise ImportStorageError(
-                    "Source fingerprint mismatch."
-                )
-
-        load_session(session_id)
-
         return {
             "session_id": session_id,
-            "validation": result,
+            "validation_id": record["validation_id"],
+            "validated_at_utc": record["validated_at_utc"],
+            "validation": record["validation"],
             "processing_enabled": False,
         }
 
-    except ImportStorageError:
+    except (ImportStorageError, ImportConfirmationError):
 
         raise HTTPException(
             status_code=409,
-            detail="Session integrity verification failed.",
+            detail="Session requires review or revalidation.",
         ) from None
 
     except ValueError:
@@ -308,12 +314,54 @@ def validate_session(
 
 
 @router.post("/{session_id}/confirm")
-def confirm_session(session_id: str):
+def confirm_session(
+    session_id: str,
+    payload: ConfirmationRequest,
+):
+    if os.environ.get(
+        "INFINITE_IMPORT_CONFIRM_ENABLED"
+    ) != "true":
 
-    raise HTTPException(
-        status_code=403,
-        detail="Import confirmation is not enabled yet.",
-    )
+        raise HTTPException(
+            status_code=403,
+            detail="Import confirmation is disabled.",
+        )
+
+    try:
+
+        confirmation = confirm_import(
+            session_id=session_id,
+            validation_id=payload.validation_id,
+            report_date=payload.report_date.isoformat(),
+            confirmed=payload.confirmed,
+        )
+
+        return {
+            "session_id": session_id,
+            "confirmation": confirmation,
+            "processing_enabled": False,
+        }
+
+    except (ImportStorageError, ImportConfirmationError):
+
+        raise HTTPException(
+            status_code=409,
+            detail="Confirmation rejected. Revalidation required.",
+        ) from None
+
+    except ValueError:
+
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid confirmation request.",
+        ) from None
+
+    except OSError:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Confirmation resources unavailable.",
+        ) from None
 
 
 @router.post("/{session_id}/process")

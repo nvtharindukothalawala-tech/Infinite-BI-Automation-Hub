@@ -1,4 +1,4 @@
-﻿"""Import API integration tests using isolated fictional data."""
+"""Import API integration tests using isolated fictional data."""
 
 import json
 from io import BytesIO
@@ -20,6 +20,12 @@ from src.import_storage import (
 )
 
 from src.import_validation import validate_import
+
+from src.import_confirmation import (
+    persist_validation,
+    confirm_import,
+)
+
 
 
 TOKEN = "synthetic-test-token-" + "x" * 40
@@ -180,6 +186,33 @@ def client(tmp_path, monkeypatch):
         "validate_import",
         lambda *args: validate_import(
             *args,
+            mapping_path=mapping_path,
+        ),
+    )
+
+    # Persistent confirmation test isolation
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "false",
+    )
+
+    monkeypatch.setattr(
+        import_router,
+        "persist_validation",
+        lambda *args: persist_validation(
+            *args,
+            imports_dir=storage,
+            mapping_path=mapping_path,
+        ),
+    )
+
+    monkeypatch.setattr(
+        import_router,
+        "confirm_import",
+        lambda **kwargs: confirm_import(
+            **kwargs,
+            imports_dir=storage,
             mapping_path=mapping_path,
         ),
     )
@@ -377,6 +410,179 @@ def test_processing_remains_disabled(client):
         response = client.post(
             f"/api/imports/{session_id}/{action}",
             headers=HEADERS,
+            json={
+                "validation_id": "0" * 32,
+                "report_date": REPORT_DATE,
+                "confirmed": True,
+            },
         )
 
         assert response.status_code == 403
+
+
+def test_persistent_validation_identity(client):
+
+    session_id = upload(client).json()["session_id"]
+
+    response = client.post(
+        f"/api/imports/{session_id}/validate",
+        headers=HEADERS,
+        json={"report_date": REPORT_DATE},
+    )
+
+    assert response.status_code == 200, response.text
+
+    result = response.json()
+
+    assert len(result["validation_id"]) == 32
+
+    assert result["validated_at_utc"]
+
+    assert result["processing_enabled"] is False
+
+
+def test_successful_api_confirmation(client, monkeypatch):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    session_id = upload(client).json()["session_id"]
+
+    validation = client.post(
+        f"/api/imports/{session_id}/validate",
+        headers=HEADERS,
+        json={"report_date": REPORT_DATE},
+    )
+
+    assert validation.status_code == 200
+
+    response = client.post(
+        f"/api/imports/{session_id}/confirm",
+        headers=HEADERS,
+        json={
+            "validation_id": validation.json()["validation_id"],
+            "report_date": REPORT_DATE,
+            "confirmed": True,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+    result = response.json()
+
+    assert result["confirmation"]["status"] == "CONFIRMED"
+
+    assert result["processing_enabled"] is False
+
+
+def test_api_confirmation_without_approval(client, monkeypatch):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    session_id = upload(client).json()["session_id"]
+
+    validation = client.post(
+        f"/api/imports/{session_id}/validate",
+        headers=HEADERS,
+        json={"report_date": REPORT_DATE},
+    )
+
+    assert validation.status_code == 200
+
+    response = client.post(
+        f"/api/imports/{session_id}/confirm",
+        headers=HEADERS,
+        json={
+            "validation_id": validation.json()["validation_id"],
+            "report_date": REPORT_DATE,
+            "confirmed": False,
+        },
+    )
+
+    assert response.status_code == 409
+
+
+def test_api_confirmation_rejects_unmapped_data(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    session_id = upload(
+        client,
+        location="Unknown Shop",
+    ).json()["session_id"]
+
+    validation = client.post(
+        f"/api/imports/{session_id}/validate",
+        headers=HEADERS,
+        json={"report_date": REPORT_DATE},
+    )
+
+    assert validation.status_code == 200
+
+    response = client.post(
+        f"/api/imports/{session_id}/confirm",
+        headers=HEADERS,
+        json={
+            "validation_id": validation.json()["validation_id"],
+            "report_date": REPORT_DATE,
+            "confirmed": True,
+        },
+    )
+
+    assert response.status_code == 409
+
+
+def test_api_confirmation_rejects_string_boolean(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    session_id = upload(client).json()["session_id"]
+
+    response = client.post(
+        f"/api/imports/{session_id}/confirm",
+        headers=HEADERS,
+        json={
+            "validation_id": "0" * 32,
+            "report_date": REPORT_DATE,
+            "confirmed": "true",
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_confirmation_does_not_enable_processing(
+    client,
+    monkeypatch,
+):
+
+    monkeypatch.setenv(
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "true",
+    )
+
+    session_id = upload(client).json()["session_id"]
+
+    response = client.post(
+        f"/api/imports/{session_id}/process",
+        headers=HEADERS,
+    )
+
+    assert response.status_code == 403
