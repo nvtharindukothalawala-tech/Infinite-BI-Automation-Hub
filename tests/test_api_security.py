@@ -1,0 +1,243 @@
+﻿"""Regression tests for local API security."""
+
+import secrets
+
+import pytest
+
+from fastapi.testclient import TestClient
+
+from backend.app.main import app
+
+
+PROTECTED_ENDPOINTS = [
+    "/api/system/status",
+    "/api/snapshots",
+    "/api/snapshots/latest",
+    "/api/snapshots/1",
+    "/api/revenue/daily?run_id=1&report_date=2026-01-01",
+    "/api/revenue/brands?run_id=1&report_date=2026-01-01",
+    "/api/revenue/groups?run_id=1&report_date=2026-01-01",
+    "/api/reports/latest?report_date=2026-01-01",
+    "/api/reports/image?report_date=2026-01-01&batch_id=demo",
+    "/api/reports/download?report_date=2026-01-01&batch_id=demo",
+    "/api/deliveries",
+    "/api/deliveries/latest",
+    "/api/deliveries/demo",
+    "/api/batches/status",
+    "/api/batches/history",
+    "/api/batches/latest",
+]
+
+
+RESTRICTED_OPERATIONS = [
+    "/api/deliveries/prepare",
+    "/api/deliveries/confirm",
+    "/api/batches/process",
+]
+
+
+@pytest.fixture
+def token(monkeypatch):
+
+    value = secrets.token_urlsafe(48)
+
+    monkeypatch.setenv(
+        "INFINITE_REPORT_API_TOKEN",
+        value,
+    )
+
+    return value
+
+
+@pytest.fixture
+def client(token):
+
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1",
+    ) as test_client:
+
+        yield test_client
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/",
+        "/api/health",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+    ],
+)
+def test_public_endpoints(client, endpoint):
+
+    assert client.get(endpoint).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    PROTECTED_ENDPOINTS,
+)
+def test_missing_token(client, endpoint):
+
+    assert client.get(endpoint).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    PROTECTED_ENDPOINTS,
+)
+def test_invalid_token(client, endpoint):
+
+    result = client.get(
+        endpoint,
+        headers={"X-API-Key": "invalid-token"},
+    )
+
+    assert result.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    RESTRICTED_OPERATIONS,
+)
+def test_unauthorized_write(client, endpoint):
+
+    assert client.post(endpoint).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    RESTRICTED_OPERATIONS,
+)
+def test_authorized_write_remains_blocked(
+    client,
+    token,
+    endpoint,
+):
+
+    result = client.post(
+        endpoint,
+        headers={"X-API-Key": token},
+        json={"confirmed": True},
+    )
+
+    assert result.status_code == 403
+
+
+def test_missing_server_token(client, monkeypatch):
+
+    monkeypatch.delenv(
+        "INFINITE_REPORT_API_TOKEN",
+        raising=False,
+    )
+
+    result = client.get("/api/snapshots")
+
+    assert result.status_code == 503
+
+
+def test_short_server_token(client, monkeypatch):
+
+    monkeypatch.setenv(
+        "INFINITE_REPORT_API_TOKEN",
+        "short-token",
+    )
+
+    result = client.get("/api/snapshots")
+
+    assert result.status_code == 503
+
+
+def test_untrusted_host(client):
+
+    result = client.get(
+        "/api/health",
+        headers={"Host": "untrusted.example"},
+    )
+
+    assert result.status_code == 400
+
+
+def test_security_headers(client):
+
+    result = client.get("/api/health")
+
+    expected = {
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+        "Permissions-Policy":
+            "camera=(), microphone=(), geolocation=()",
+    }
+
+    for key, value in expected.items():
+
+        assert result.headers[key] == value
+
+
+def test_cross_origin_restrictions(client):
+
+    result = client.get(
+        "/api/health",
+        headers={"Origin": "https://untrusted.example"},
+    )
+
+    assert (
+        "Access-Control-Allow-Origin"
+        not in result.headers
+    )
+
+
+def test_health_safety_settings(client):
+
+    result = client.get("/api/health")
+
+    data = result.json()
+
+    assert data["status"] == "healthy"
+    assert data["distribution_enabled"] is False
+    assert data["batch_execution_enabled"] is False
+
+
+def test_openapi_documentation(client):
+
+    schema = client.get("/openapi.json").json()
+
+    operations = []
+
+    for path, definitions in schema["paths"].items():
+
+        for method, operation in definitions.items():
+
+            if method in ("get", "post"):
+
+                operations.append(
+                    (path, method, operation)
+                )
+
+    assert len(operations) == 21
+
+    assert sum(
+        bool(operation.get("security"))
+        for _, _, operation in operations
+    ) == 19
+
+    for path, _, operation in operations:
+
+        expected = path not in (
+            "/",
+            "/api/health",
+        )
+
+        assert bool(
+            operation.get("security")
+        ) == expected
+
+    assert len(schema["tags"]) == 8
+
+    assert schema["components"][
+        "securitySchemes"
+    ]["LocalAPIAccess"]["name"] == "X-API-Key"
