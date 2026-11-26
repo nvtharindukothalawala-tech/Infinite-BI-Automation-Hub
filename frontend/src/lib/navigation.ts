@@ -1,5 +1,6 @@
-﻿import {
+import {
   LayoutDashboard,
+  UploadCloud,
   ChartNoAxesCombined,
   ChartColumn,
   Layers,
@@ -14,6 +15,11 @@ export const navigation = [
     title: "Overview",
     href: "/",
     icon: LayoutDashboard,
+  },
+  {
+    title: "Data Import Center",
+    href: "/imports",
+    icon: UploadCloud,
   },
   {
     title: "Revenue Analytics",
