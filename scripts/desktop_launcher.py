@@ -126,13 +126,43 @@ def load_environment():
 
     environment.update(settings)
 
-    # Keep write operations disabled in launcher testing.
+    # Enable imports only through explicit local configuration.
 
-    environment["INFINITE_IMPORT_CONFIRM_ENABLED"] = "false"
+    enabled = (
+        settings.get("INFINITE_LOCAL_REPORTING_ENABLED")
+        == "true"
+    )
 
-    environment["INFINITE_IMPORT_EXECUTION_ENABLED"] = "false"
+    if enabled:
 
-    environment["INFINITE_IMPORT_UI_EXECUTION_ENABLED"] = "false"
+        required = {
+            "INFINITE_IMPORT_DEV_TOKEN": 32,
+            "INFINITE_IMPORT_OPERATOR_CODE": 12,
+            "INFINITE_OPERATOR_SESSION_SECRET": 32,
+        }
+
+        for key, minimum in required.items():
+
+            if len(settings.get(key, "")) < minimum:
+
+                raise RuntimeError(
+                    f"Required security configuration missing: {key}"
+                )
+
+        if settings["INFINITE_IMPORT_DEV_TOKEN"] != token:
+
+            raise RuntimeError("Import API token mismatch.")
+
+    flag = "true" if enabled else "false"
+
+    for key in (
+        "INFINITE_IMPORT_DEV_ENABLED",
+        "INFINITE_IMPORT_CONFIRM_ENABLED",
+        "INFINITE_IMPORT_EXECUTION_ENABLED",
+        "INFINITE_IMPORT_UI_EXECUTION_ENABLED",
+    ):
+
+        environment[key] = flag
 
     return environment
 
