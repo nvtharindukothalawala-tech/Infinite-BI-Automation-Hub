@@ -1,4 +1,5 @@
-﻿import { z } from "zod";
+import { getLocalRuntime } from "@/lib/config/local-runtime";
+import { z } from "zod";
 
 import { ApiError } from "@/lib/api/client";
 
@@ -50,8 +51,8 @@ export async function GET(request: Request) {
   const host = request.headers.get("host");
 
   if (
-    host !== "127.0.0.1:3000" &&
-    host !== "localhost:3000"
+    host !== getLocalRuntime().frontendHost &&
+    host !== getLocalRuntime().localhostHost
   ) {
     return errorResponse(
       "Host not permitted.",

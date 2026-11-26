@@ -1,3 +1,4 @@
+import { getLocalRuntime } from "@/lib/config/local-runtime";
 import "server-only";
 
 import {
@@ -74,8 +75,8 @@ export async function POST(request: NextRequest) {
   }
 
   if (
-    request.headers.get("origin") !== "http://127.0.0.1:3001" ||
-    request.headers.get("host") !== "127.0.0.1:3001" ||
+    request.headers.get("origin") !== getLocalRuntime().frontendOrigin ||
+    request.headers.get("host") !== getLocalRuntime().frontendHost ||
     request.headers.get("x-import-request") !== "1" ||
     request.headers.get("sec-fetch-site") === "cross-site"
   ) {
@@ -163,7 +164,7 @@ export async function POST(request: NextRequest) {
   }
 
   const baseUrl =
-    `http://127.0.0.1:8001/api/imports/${input.session_id}`;
+    `${getLocalRuntime().backendUrl}/api/imports/${input.session_id}`;
 
   const headers = {
     "X-API-Key": token,

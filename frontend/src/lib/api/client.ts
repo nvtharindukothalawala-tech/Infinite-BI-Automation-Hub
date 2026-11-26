@@ -1,4 +1,5 @@
-﻿import "server-only";
+import { getLocalRuntime } from "@/lib/config/local-runtime";
+import "server-only";
 
 import { z } from "zod";
 
@@ -16,7 +17,7 @@ function getApiConfiguration() {
   const baseUrl = process.env.INFINITE_API_BASE_URL;
   const token = process.env.INFINITE_REPORT_API_TOKEN;
 
-  if (baseUrl !== "http://127.0.0.1:8000") {
+  if (baseUrl !== getLocalRuntime().backendUrl) {
     throw new ApiError(
       503,
       "Invalid backend configuration.",

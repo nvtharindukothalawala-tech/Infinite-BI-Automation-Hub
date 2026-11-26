@@ -1,4 +1,5 @@
-﻿import "server-only";
+import { getLocalRuntime } from "@/lib/config/local-runtime";
+import "server-only";
 
 import { createHash } from "node:crypto";
 
@@ -29,7 +30,7 @@ export async function getReportFile(
   const token = process.env.INFINITE_REPORT_API_TOKEN;
 
   if (
-    baseUrl !== "http://127.0.0.1:8000" ||
+    baseUrl !== getLocalRuntime().backendUrl ||
     !token ||
     token.length < 32
   ) {

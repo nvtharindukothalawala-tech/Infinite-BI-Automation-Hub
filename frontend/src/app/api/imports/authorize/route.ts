@@ -1,4 +1,5 @@
-﻿import "server-only";
+import { getLocalRuntime } from "@/lib/config/local-runtime";
+import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
 
@@ -33,8 +34,8 @@ function enabled(): boolean {
 function allowed(request: NextRequest): boolean {
 
   return (
-    request.headers.get("host") === "127.0.0.1:3001" &&
-    request.headers.get("origin") === "http://127.0.0.1:3001" &&
+    request.headers.get("host") === getLocalRuntime().frontendHost &&
+    request.headers.get("origin") === getLocalRuntime().frontendOrigin &&
     request.headers.get("x-import-request") === "1" &&
     request.headers.get("sec-fetch-site") !== "cross-site"
   );
@@ -156,7 +157,7 @@ export async function GET(request: NextRequest) {
 
   if (
     !enabled() ||
-    request.headers.get("host") !== "127.0.0.1:3001" ||
+    request.headers.get("host") !== getLocalRuntime().frontendHost ||
     request.headers.get("x-import-request") !== "1" ||
     request.headers.get("sec-fetch-site") === "cross-site"
   ) {

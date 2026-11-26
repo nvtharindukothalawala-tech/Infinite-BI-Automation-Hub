@@ -1,3 +1,4 @@
+import { getLocalRuntime } from "@/lib/config/local-runtime";
 import "server-only";
 
 import { NextRequest, NextResponse } from "next/server";
@@ -65,11 +66,11 @@ export async function POST(request: NextRequest) {
     return fail("Development imports are disabled.", 403);
   }
 
-  const allowedOrigin = "http://127.0.0.1:3001";
+  const allowedOrigin = getLocalRuntime().frontendOrigin;
 
   if (
     request.headers.get("origin") !== allowedOrigin ||
-    request.headers.get("host") !== "127.0.0.1:3001" ||
+    request.headers.get("host") !== getLocalRuntime().frontendHost ||
     request.headers.get("x-import-request") !== "1" ||
     request.headers.get("sec-fetch-site") === "cross-site"
   ) {
@@ -140,7 +141,7 @@ export async function POST(request: NextRequest) {
       offset += chunk.byteLength;
     }
 
-    const baseUrl = "http://127.0.0.1:8001";
+    const baseUrl = getLocalRuntime().backendUrl;
 
     const uploadResponse = await fetch(
       `${baseUrl}/api/imports/upload`,
