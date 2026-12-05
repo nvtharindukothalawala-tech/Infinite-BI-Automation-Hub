@@ -1,4 +1,4 @@
-﻿"""Automated tests for incoming SOP dump processing."""
+"""Automated tests for incoming SOP dump processing."""
 
 import json
 import sqlite3
@@ -303,7 +303,7 @@ def test_valid_reporting_period():
     assert result["report_day_rows"] == 1
 
 
-def test_previous_month_rejected():
+def test_previous_month_accepted():
 
     df = pd.DataFrame({
         "Date": pd.to_datetime([
@@ -312,12 +312,103 @@ def test_previous_month_rejected():
         ])
     })
 
+    result = validate_period(
+        df,
+        "Date",
+        date(2026, 1, 3),
+    )
+
+    assert result["rows"] == 2
+    assert result["first_date"] == "2025-12-31"
+    assert result["last_date"] == "2026-01-02"
+    assert result["report_day_rows"] == 0
+
+
+def test_cross_month_comparison_accepted():
+
+    from src.dump_validator import (
+        missing_comparison_sales_dates,
+    )
+
+    df = pd.DataFrame({
+        "Date": pd.to_datetime([
+            "2026-11-30",
+            "2026-12-01",
+        ])
+    })
+
+    result = validate_period(
+        df,
+        "Date",
+        date(2026, 12, 1),
+    )
+
+    assert result["rows"] == 2
+    assert result["report_day_rows"] == 1
+    assert result["first_date"] == "2026-11-30"
+    assert result["last_date"] == "2026-12-01"
+
+    assert missing_comparison_sales_dates(
+        df,
+        date(2026, 12, 1),
+    ) == []
+
+
+def test_missing_previous_day_detected():
+
+    from src.dump_validator import (
+        missing_comparison_sales_dates,
+    )
+
+    df = pd.DataFrame({
+        "Date": pd.to_datetime([
+            "2026-12-01",
+        ])
+    })
+
+    missing = missing_comparison_sales_dates(
+        df,
+        date(2026, 12, 1),
+    )
+
+    assert missing == ["2026-11-30"]
+
+
+def test_missing_current_day_detected():
+
+    from src.dump_validator import (
+        missing_comparison_sales_dates,
+    )
+
+    df = pd.DataFrame({
+        "Date": pd.to_datetime([
+            "2026-11-30",
+        ])
+    })
+
+    missing = missing_comparison_sales_dates(
+        df,
+        date(2026, 12, 1),
+    )
+
+    assert missing == ["2026-12-01"]
+
+
+def test_missing_transaction_date_rejected():
+
+    df = pd.DataFrame({
+        "Date": pd.to_datetime([
+            "2026-12-01",
+            None,
+        ])
+    })
+
     with pytest.raises(DumpValidationError):
 
         validate_period(
             df,
             "Date",
-            date(2026, 1, 3),
+            date(2026, 12, 1),
         )
 
 

@@ -1,4 +1,4 @@
-﻿"""Read-only validation service for the Data Import Center."""
+"""Read-only validation service for the Data Import Center."""
 
 from collections import Counter
 from datetime import date
@@ -23,7 +23,7 @@ from src.mapping import (
     verify_reconciliation,
 )
 
-from src.dump_validator import validate_period
+from src.dump_validator import (validate_period, missing_comparison_sales_dates, comparison_coverage_message)
 
 
 def fingerprint(path):
@@ -165,9 +165,12 @@ def validate_import(
 
         reconciled = True
 
+    missing = missing_comparison_sales_dates(sales, selected_date)
     warnings = [
         "Source export completeness is not verified."
     ]
+    if missing:
+        warnings.append(comparison_coverage_message(missing))
 
     if sales_summary["report_day_rows"] == 0:
         warnings.append(
@@ -189,7 +192,7 @@ def validate_import(
     return {
         "report_date": selected_date.isoformat(),
         "status": (
-            "VALIDATED" if not issues else "REVIEW_REQUIRED"
+            "VALIDATED" if not issues and not missing else "REVIEW_REQUIRED"
         ),
         "sales": sales_summary,
         "returns": returns_summary,

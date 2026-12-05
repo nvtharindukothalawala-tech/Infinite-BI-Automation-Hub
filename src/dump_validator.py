@@ -1,4 +1,4 @@
-﻿"""Validate incoming SOP dump batches before processing."""
+"""Validate incoming SOP dump batches before processing."""
 
 import argparse
 
@@ -36,14 +36,9 @@ class DumpValidationError(ValueError):
 
 def validate_period(dataframe, column, report_date):
 
-    month_start = report_date.replace(day=1)
-
     dates = dataframe[column].dt.date
 
-    invalid = (
-        (dates < month_start)
-        | (dates > report_date)
-    )
+    invalid = dates.isna() | (dates > report_date)
 
     if invalid.any():
 
@@ -69,6 +64,21 @@ def validate_period(dataframe, column, report_date):
             (dates == report_date).sum()
         ),
     }
+
+
+def missing_comparison_sales_dates(dataframe, report_date):
+    """Conservative coverage gate: a missing sales day is not verified zero sales."""
+    from datetime import timedelta
+    observed = set(dataframe["Date"].dt.date.dropna())
+    required = (report_date - timedelta(days=1), report_date)
+    return [day.isoformat() for day in required if day not in observed]
+
+
+def comparison_coverage_message(missing):
+    return ("Sales export has no transactions for required date(s): "
+            + ", ".join(missing)
+            + ". Select the matching reporting date or export both days again. "
+              "A genuine zero-sales day requires separate source verification.")
 
 
 def find_existing_snapshot(
@@ -145,6 +155,10 @@ def validate_dump_pair(
         report_date,
     )
 
+    missing = missing_comparison_sales_dates(sales, report_date)
+    if missing:
+        raise DumpValidationError(comparison_coverage_message(missing))
+
     if file_hash(sales_path) != sales_hash:
 
         raise DumpValidationError(
@@ -186,9 +200,7 @@ def validate_dump_pair(
 
     return {
         "report_date": report_date.isoformat(),
-        "period_start": report_date.replace(
-            day=1
-        ).isoformat(),
+        "period_start": min(sales_summary["first_date"], returns_summary["first_date"] or sales_summary["first_date"]),
         "sales": sales_summary,
         "returns": returns_summary,
         "sales_sha256": sales_hash,

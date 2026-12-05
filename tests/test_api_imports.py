@@ -57,7 +57,8 @@ def workbook_bytes(columns, rows):
     return buffer.getvalue()
 
 
-def sales_bytes(location="Demo Shop"):
+
+def sales_bytes(location="Demo Shop", *, include_previous_day=True):
 
     transaction = {
         "Bill No": "DEMO-S001",
@@ -75,6 +76,15 @@ def sales_bytes(location="Demo Shop"):
         "Total (incl. VAT)": 1180,
     }
 
+    previous_transaction = {
+        **transaction,
+        "Bill No": "DEMO-S002",
+        "Date": "2026-11-25 10:00:00",
+    }
+
+    transactions = [previous_transaction, transaction] if include_previous_day else [transaction]
+    total = sum(row["Sales Amount"] for row in transactions)
+
     return workbook_bytes(
         SALES_COLUMNS + [
             "VAT Amount",
@@ -83,15 +93,16 @@ def sales_bytes(location="Demo Shop"):
         [
             {
                 "Bill No": "Page Total",
-                "Sales Amount": 1000,
+                "Sales Amount": total,
             },
             {
                 "Bill No": "Grand Total",
-                "Sales Amount": 1000,
+                "Sales Amount": total,
             },
-            transaction,
+            *transactions,
         ],
     )
+
 
 
 def returns_bytes():
@@ -225,7 +236,7 @@ def client(tmp_path, monkeypatch):
         yield test_client
 
 
-def upload(client, location="Demo Shop"):
+def upload(client, location="Demo Shop", *, include_previous_day=True):
 
     return client.post(
         "/api/imports/upload",
@@ -233,7 +244,7 @@ def upload(client, location="Demo Shop"):
         files={
             "sales": (
                 "demo_sales.xlsx",
-                sales_bytes(location),
+                sales_bytes(location, include_previous_day=include_previous_day),
             ),
             "returns": (
                 "demo_returns.xlsx",
@@ -288,7 +299,10 @@ def test_complete_import_validation(client):
     result = response.json()["validation"]
 
     assert result["status"] == "VALIDATED"
-    assert result["sales"]["rows"] == 1
+    assert result["sales"]["rows"] == 2
+    assert result["sales"]["report_day_rows"] == 1
+    assert result["sales"]["first_date"] == "2026-11-25"
+    assert result["sales"]["last_date"] == REPORT_DATE
     assert result["returns"]["rows"] == 1
     assert result["summary_rows_removed"] == 2
     assert len(result["excluded_sales_columns"]) == 2
@@ -808,3 +822,33 @@ def test_execution_api_handles_failure(
     assert response.status_code == 500
 
     assert "Synthetic confidential error" not in response.text
+
+
+def test_missing_previous_day_requires_review(client, monkeypatch):
+    monkeypatch.setenv("INFINITE_IMPORT_CONFIRM_ENABLED", "true")
+    uploaded = upload(client, include_previous_day=False)
+    assert uploaded.status_code == 201, uploaded.text
+    session_id = uploaded.json()["session_id"]
+    response = client.post(
+        f"/api/imports/{session_id}/validate",
+        headers=HEADERS,
+        json={"report_date": REPORT_DATE},
+    )
+    assert response.status_code == 200, response.text
+    record = response.json()
+    result = record["validation"]
+    assert result["status"] == "REVIEW_REQUIRED"
+    assert result["financial_reconciliation"] is True
+    assert result["mapping_issues"] == []
+    assert result["distribution_enabled"] is False
+    assert any("2026-11-25" in warning for warning in result["warnings"])
+    confirmation = client.post(
+        f"/api/imports/{session_id}/confirm",
+        headers=HEADERS,
+        json={
+            "validation_id": record["validation_id"],
+            "report_date": REPORT_DATE,
+            "confirmed": True,
+        },
+    )
+    assert confirmation.status_code == 409, confirmation.text

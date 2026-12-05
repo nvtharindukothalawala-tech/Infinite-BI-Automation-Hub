@@ -84,7 +84,7 @@ def workspace(tmp_path, monkeypatch):
             "batch_id": "synthetic-batch",
             "run_id": 1,
             "database_status": "LOADED",
-            "sales_rows": 1,
+            "sales_rows": 2,
             "returns_rows": 1,
             "reports": [{}, {}, {}],
             "report_status": "DEVELOPMENT ONLY",
