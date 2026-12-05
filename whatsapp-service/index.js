@@ -1,0 +1,457 @@
+const fs = require("fs");
+const path = require("path");
+const express = require("express");
+const QRCode = require("qrcode");
+const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
+
+function loadDotEnv(envPath) {
+    if (!fs.existsSync(envPath)) return;
+    const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const eqIdx = line.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim();
+        const val = line.slice(eqIdx + 1).trim();
+        if (!(key in process.env)) {
+            process.env[key] = val;
+        }
+    }
+}
+
+loadDotEnv(path.join(__dirname, ".env"));
+
+const app = express();
+const PORT = 3100;
+const HOST = "127.0.0.1";
+
+const DEFAULT_CHROME_PATH = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+const chromePath = process.env.CHROME_EXECUTABLE_PATH || DEFAULT_CHROME_PATH;
+const authDataPath = path.join(__dirname, ".wwebjs_auth");
+
+const sendingEnabled = String(process.env.WHATSAPP_DEV_SEND_ENABLED || "").toLowerCase() === "true";
+const allowedTestGroups = new Set(
+    String(process.env.WHATSAPP_ALLOWED_TEST_GROUPS || "")
+        .split(",")
+        .map((id) => id.trim())
+        .filter((id) => id.endsWith("@g.us"))
+);
+
+app.disable("x-powered-by");
+app.use(express.json({ limit: "64kb" }));
+
+app.use((req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+});
+
+const state = {
+    mode: sendingEnabled ? "dev-test-send" : "dev-auth-only",
+    sendingEnabled,
+    allowedTestGroupCount: allowedTestGroups.size,
+    status: "initializing",
+    loadingPercent: null,
+    loadingMessage: null,
+    connected: false,
+    authenticated: false,
+    qrReady: false,
+    qrDataUrl: null,
+    account: null,
+    chromePath,
+    chromeFound: fs.existsSync(chromePath),
+    lastError: null
+};
+
+let client = null;
+
+process.on("unhandledRejection", (reason) => {
+    const message = reason && reason.message ? reason.message : String(reason);
+    if (message.includes("EBUSY")) {
+        state.status = "disconnected";
+        state.connected = false;
+        state.authenticated = false;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.lastError = "Windows file-lock warning during session cleanup.";
+        console.warn("[WhatsApp] Ignored Windows file-lock warning during logout cleanup.");
+        return;
+    }
+    console.error("[ERROR] Unhandled rejection:", message);
+});
+
+function initWhatsAppClient() {
+    if (!state.chromeFound) {
+        state.status = "error";
+        state.lastError = `Chrome executable not found at: ${chromePath}`;
+        console.error("[ERROR]", state.lastError);
+        return;
+    }
+
+    client = new Client({
+        authStrategy: new LocalAuth({
+            clientId: "ibv-dev-session",
+            dataPath: authDataPath
+        }),
+        puppeteer: {
+            executablePath: chromePath,
+            headless: true,
+            args: [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-crash-reporter"
+            ]
+        }
+    });
+
+    client.on("loading_screen", (percent, message) => {
+        state.loadingPercent = percent;
+        state.loadingMessage = message;
+        console.log(`[WhatsApp] Loading: ${percent}% - ${message}`);
+    });
+
+    client.on("change_state", (waState) => {
+        console.log(`[WhatsApp] State changed: ${waState}`);
+    });
+
+    client.on("qr", async (qr) => {
+        try {
+            state.status = "qr_ready";
+            state.connected = false;
+            state.authenticated = false;
+            state.qrReady = true;
+            state.qrDataUrl = await QRCode.toDataURL(qr);
+            state.lastError = null;
+            console.log("[WhatsApp] QR code generated -> Open http://127.0.0.1:3100/api/whatsapp/qr");
+        } catch (err) {
+            state.lastError = `QR encoding failed: ${err.message}`;
+            console.error("[ERROR]", state.lastError);
+        }
+    });
+
+    client.on("authenticated", () => {
+        state.status = "authenticated";
+        state.authenticated = true;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.lastError = null;
+        console.log("[WhatsApp] Session authenticated.");
+    });
+
+    client.on("auth_failure", (msg) => {
+        state.status = "auth_failure";
+        state.connected = false;
+        state.authenticated = false;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.lastError = `Authentication failure: ${msg}`;
+        console.error("[ERROR]", state.lastError);
+    });
+
+    client.on("ready", () => {
+        const info = client.info || {};
+        state.status = "ready";
+        state.loadingPercent = 100;
+        state.loadingMessage = "Ready";
+        state.connected = true;
+        state.authenticated = true;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.account = {
+            pushname: info.pushname || null,
+            platform: info.platform || null
+        };
+        state.lastError = null;
+        console.log(`[WhatsApp] Client is ready (test sending: ${sendingEnabled ? "ALLOWLISTED ONLY" : "DISABLED"}).`);
+    });
+
+    client.on("disconnected", (reason) => {
+        state.status = "disconnected";
+        state.connected = false;
+        state.authenticated = false;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.account = null;
+        state.lastError = `Disconnected: ${reason}`;
+        console.warn("[WhatsApp] Client disconnected:", reason);
+    });
+
+    client.initialize().catch((err) => {
+        state.status = "error";
+        state.lastError = `Client initialization failed: ${err.message}`;
+        console.error("[ERROR]", state.lastError);
+    });
+}
+
+app.get("/", (req, res) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.send(`<!doctype html>
+<html>
+<head><title>Infinite BI WhatsApp Service</title></head>
+<body style="font-family: sans-serif; max-width: 600px; margin: 40px auto; line-height: 1.6;">
+  <h2>Infinite BI WhatsApp Service</h2>
+  <p><strong>Mode:</strong> ${state.mode} | <strong>Status:</strong> ${state.status} | <strong>Allowed Test Groups:</strong> ${state.allowedTestGroupCount}</p>
+  <ul>
+    <li><a href="/api/whatsapp/qr">Open QR Scan Page (/api/whatsapp/qr)</a></li>
+    <li><a href="/api/whatsapp/status">View JSON Status (/api/whatsapp/status)</a></li>
+    <li><a href="/api/whatsapp/groups">List Joined Groups (/api/whatsapp/groups)</a></li>
+    <li><a href="/health">Health Check (/health)</a></li>
+  </ul>
+</body>
+</html>`);
+});
+
+app.get("/health", (req, res) => {
+    res.json({
+        success: true,
+        service: "Infinite BI WhatsApp Service",
+        mode: state.mode,
+        sendingEnabled: state.sendingEnabled,
+        allowedTestGroupCount: state.allowedTestGroupCount,
+        chromeFound: state.chromeFound,
+        status: state.status
+    });
+});
+
+app.get("/api/whatsapp/status", (req, res) => {
+    res.json({
+        mode: state.mode,
+        sendingEnabled: state.sendingEnabled,
+        allowedTestGroupCount: state.allowedTestGroupCount,
+        status: state.status,
+        loadingPercent: state.loadingPercent,
+        loadingMessage: state.loadingMessage,
+        connected: state.connected,
+        authenticated: state.authenticated,
+        qrReady: state.qrReady,
+        account: state.account,
+        chromePath: state.chromePath,
+        chromeFound: state.chromeFound,
+        lastError: state.lastError
+    });
+});
+
+app.get("/api/whatsapp/qr", (req, res) => {
+    if (state.authenticated || state.connected) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.send(`<!doctype html>
+<html>
+<head><title>Infinite BI - WhatsApp Authenticated</title></head>
+<body style="font-family: sans-serif; text-align: center; padding: 24px;">
+  <h2>WhatsApp Test Session Connected</h2>
+  <p>Status: <strong>${state.status}</strong> | Mode: <strong>${state.mode}</strong>.</p>
+  <p><a href="/">Back to Home</a></p>
+</body>
+</html>`);
+    }
+
+    if (!state.qrReady || !state.qrDataUrl) {
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        return res.status(202).send(`<!doctype html>
+<html>
+<head>
+  <title>Infinite BI - Waiting for QR</title>
+  <meta http-equiv="refresh" content="3" />
+</head>
+<body style="font-family: sans-serif; text-align: center; padding: 24px;">
+  <h2>Waiting for QR Code...</h2>
+  <p>Current status: <strong>${state.status}</strong>. This page refreshes automatically every 3 seconds.</p>
+</body>
+</html>`);
+    }
+
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.send(`<!doctype html>
+<html>
+<head>
+  <title>Infinite BI - WhatsApp Test QR</title>
+  <meta http-equiv="refresh" content="15" />
+</head>
+<body style="font-family: sans-serif; text-align: center; padding: 24px;">
+  <h2>Infinite BI WhatsApp Service (Dev Test Only)</h2>
+  <p>Scan with a <strong>personal test account only</strong>.</p>
+  <img src="${state.qrDataUrl}" alt="WhatsApp QR Code" style="width: 280px; height: 280px; border: 1px solid #ccc;" />
+  <p style="font-size: 12px; color: #666;">Auto-refreshes every 15 seconds while waiting for scan.</p>
+</body>
+</html>`);
+});
+
+app.get("/api/whatsapp/groups", async (req, res) => {
+    if (!client || !state.connected) {
+        return res.status(503).json({
+            success: false,
+            status: state.status,
+            message: "WhatsApp client is not ready yet."
+        });
+    }
+
+    try {
+        const search = String(req.query.search || "").trim().toLowerCase();
+        const chats = await client.getChats();
+        const groups = chats
+            .filter((chat) => chat.isGroup)
+            .map((chat) => {
+                const id = chat.id && chat.id._serialized ? chat.id._serialized : null;
+                return {
+                    id,
+                    name: chat.name || "(Unnamed Group)",
+                    participantCount: Array.isArray(chat.participants) ? chat.participants.length : null,
+                    allowlisted: Boolean(id && allowedTestGroups.has(id))
+                };
+            })
+            .filter((group) => !search || group.name.toLowerCase().includes(search))
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+        res.json({
+            success: true,
+            mode: state.mode,
+            sendingEnabled: state.sendingEnabled,
+            count: groups.length,
+            groups
+        });
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            message: `Failed to fetch groups: ${err.message}`
+        });
+    }
+});
+
+app.post("/api/whatsapp/test-send", async (req, res) => {
+    if (!sendingEnabled) {
+        return res.status(403).json({
+            success: false,
+            message: "Sending is disabled (WHATSAPP_DEV_SEND_ENABLED is not true)."
+        });
+    }
+
+    if (!client || !state.connected) {
+        return res.status(503).json({
+            success: false,
+            status: state.status,
+            message: "WhatsApp client is not ready yet."
+        });
+    }
+
+    const { groupId, message, imagePath, dryRun = true } = req.body || {};
+
+    if (!groupId || typeof groupId !== "string" || !allowedTestGroups.has(groupId.trim())) {
+        return res.status(403).json({
+            success: false,
+            message: "Target groupId is not in WHATSAPP_ALLOWED_TEST_GROUPS."
+        });
+    }
+
+    const cleanMessage = typeof message === "string" ? message.trim() : "";
+    if (!cleanMessage) {
+        return res.status(400).json({
+            success: false,
+            message: "A non-empty test message is required."
+        });
+    }
+
+    if (imagePath) {
+        const resolvedImage = path.resolve(String(imagePath));
+        const ext = path.extname(resolvedImage).toLowerCase();
+        if (![".png", ".jpg", ".jpeg"].includes(ext) || !fs.existsSync(resolvedImage)) {
+            return res.status(400).json({
+                success: false,
+                message: "imagePath must point to an existing .png, .jpg, or .jpeg file."
+            });
+        }
+    }
+
+    if (dryRun !== false) {
+        return res.json({
+            success: true,
+            dryRun: true,
+            accepted: true,
+            sent: false,
+            groupId: groupId.trim(),
+            messagePreview: cleanMessage,
+            imagePath: imagePath ? path.resolve(String(imagePath)) : null
+        });
+    }
+
+    try {
+        let sentMsg;
+        if (imagePath) {
+            const media = MessageMedia.fromFilePath(path.resolve(String(imagePath)));
+            sentMsg = await client.sendMessage(groupId.trim(), media, { caption: cleanMessage });
+        } else {
+            sentMsg = await client.sendMessage(groupId.trim(), cleanMessage);
+        }
+
+        res.json({
+            success: true,
+            dryRun: false,
+            accepted: true,
+            sent: true,
+            groupId: groupId.trim(),
+            messageId: sentMsg && sentMsg.id ? sentMsg.id._serialized : null,
+            timestamp: sentMsg ? sentMsg.timestamp : null
+        });
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            sent: false,
+            message: `Send failed: ${err.message}`
+        });
+    }
+});
+
+app.post("/api/whatsapp/logout", async (req, res) => {
+    if (!client) {
+        return res.status(400).json({
+            success: false,
+            message: "WhatsApp client is not initialized."
+        });
+    }
+
+    try {
+        await client.logout();
+        state.status = "logged_out";
+        state.connected = false;
+        state.authenticated = false;
+        state.qrReady = false;
+        state.qrDataUrl = null;
+        state.account = null;
+        res.json({
+            success: true,
+            status: state.status,
+            message: "Logged out of local WhatsApp test session."
+        });
+    } catch (err) {
+        res.status(500).json({
+            success: false,
+            message: `Logout encountered an error: ${err.message}`
+        });
+    }
+});
+
+const server = app.listen(PORT, HOST, () => {
+    console.log("------------------------------------");
+    console.log("Infinite BI WhatsApp Service");
+    console.log(`Mode: ${state.mode}`);
+    console.log(`URL: http://${HOST}:${PORT}`);
+    console.log(`Chrome found: ${state.chromeFound}`);
+    console.log(`Allowed test groups: ${state.allowedTestGroupCount}`);
+    console.log("------------------------------------");
+    initWhatsAppClient();
+});
+
+async function shutdown() {
+    console.log("\nShutting down WhatsApp service...");
+    if (client) {
+        try {
+            await client.destroy();
+        } catch (err) {
+            console.error("Error destroying client:", err.message);
+        }
+    }
+    server.close(() => process.exit(0));
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
