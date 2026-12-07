@@ -1,4 +1,5 @@
 const fs = require("fs");
+const crypto = require("crypto");
 const path = require("path");
 const express = require("express");
 const QRCode = require("qrcode");
@@ -21,6 +22,41 @@ function loadDotEnv(envPath) {
 }
 
 loadDotEnv(path.join(__dirname, ".env"));
+
+const deliveryToken =
+    String(process.env.WHATSAPP_INTERNAL_API_TOKEN || "");
+
+const deliveryRoot = path.resolve(
+    __dirname,
+    "..",
+    "data",
+    "whatsapp-test-delivery"
+);
+
+function authorizeDelivery(req, res, next) {
+    const supplied = Buffer.from(
+        String(req.get("X-WhatsApp-Token") || ""),
+        "utf8"
+    );
+
+    const expected = Buffer.from(
+        deliveryToken,
+        "utf8"
+    );
+
+    if (
+        expected.length < 32 ||
+        supplied.length !== expected.length ||
+        !crypto.timingSafeEqual(supplied, expected)
+    ) {
+        return res.status(401).json({
+            success: false,
+            message: "Internal authorization required."
+        });
+    }
+
+    next();
+}
 
 const app = express();
 const PORT = 3100;
@@ -318,8 +354,19 @@ app.get("/api/whatsapp/groups", async (req, res) => {
     }
 });
 
-app.post("/api/whatsapp/test-send", async (req, res) => {
-    if (!sendingEnabled) {
+app.post(
+    "/api/whatsapp/test-send",
+    authorizeDelivery,
+    async (req, res) => {
+
+    if (req.body?.dryRun !== true && req.body?.dryRun !== false) {
+        return res.status(400).json({
+            success: false,
+            message: "Explicit dryRun boolean is required."
+        });
+    }
+
+    if (!sendingEnabled && req.body.dryRun === false) {
         return res.status(403).json({
             success: false,
             message: "Sending is disabled (WHATSAPP_DEV_SEND_ENABLED is not true)."
@@ -351,13 +398,54 @@ app.post("/api/whatsapp/test-send", async (req, res) => {
         });
     }
 
+    let verifiedImage = null;
+
     if (imagePath) {
-        const resolvedImage = path.resolve(String(imagePath));
-        const ext = path.extname(resolvedImage).toLowerCase();
-        if (![".png", ".jpg", ".jpeg"].includes(ext) || !fs.existsSync(resolvedImage)) {
+        try {
+            const root = fs.realpathSync(deliveryRoot);
+
+            const resolved = fs.realpathSync(
+                path.resolve(String(imagePath))
+            );
+
+            const relative = path.relative(root, resolved);
+
+            if (
+                !relative ||
+                relative === ".." ||
+                relative.startsWith(".." + path.sep) ||
+                path.isAbsolute(relative) ||
+                path.extname(resolved).toLowerCase() !== ".png"
+            ) {
+                throw new Error("Invalid image location.");
+            }
+
+            const info = fs.statSync(resolved);
+
+            if (
+                !info.isFile() ||
+                info.size <= 8 ||
+                info.size > 10 * 1024 * 1024
+            ) {
+                throw new Error("Invalid image size.");
+            }
+
+            const bytes = fs.readFileSync(resolved);
+
+            const pngSignature = Buffer.from([
+                137, 80, 78, 71, 13, 10, 26, 10
+            ]);
+
+            if (!bytes.subarray(0, 8).equals(pngSignature)) {
+                throw new Error("Invalid PNG format.");
+            }
+
+            verifiedImage = bytes;
+
+        } catch {
             return res.status(400).json({
                 success: false,
-                message: "imagePath must point to an existing .png, .jpg, or .jpeg file."
+                message: "Only approved test PNG files are accepted."
             });
         }
     }
@@ -377,7 +465,11 @@ app.post("/api/whatsapp/test-send", async (req, res) => {
     try {
         let sentMsg;
         if (imagePath) {
-            const media = MessageMedia.fromFilePath(path.resolve(String(imagePath)));
+            const media = new MessageMedia(
+                "image/png",
+                verifiedImage.toString("base64"),
+                "daily-revenue-test.png"
+            );
             sentMsg = await client.sendMessage(groupId.trim(), media, { caption: cleanMessage });
         } else {
             sentMsg = await client.sendMessage(groupId.trim(), cleanMessage);
@@ -401,7 +493,7 @@ app.post("/api/whatsapp/test-send", async (req, res) => {
     }
 });
 
-app.post("/api/whatsapp/logout", async (req, res) => {
+app.post("/api/whatsapp/logout", authorizeDelivery, async (req, res) => {
     if (!client) {
         return res.status(400).json({
             success: false,

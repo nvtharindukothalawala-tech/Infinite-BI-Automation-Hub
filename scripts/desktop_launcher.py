@@ -126,6 +126,19 @@ def load_environment():
 
     environment.update(settings)
 
+    # WhatsApp live testing requires explicit runtime opt-in.
+    # Saved configuration cannot enable these flags by default.
+    for key in (
+        "WHATSAPP_GATEWAY_ENABLED",
+        "WHATSAPP_DEV_SEND_ENABLED",
+        "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED",
+    ):
+        environment[key] = (
+            "true"
+            if os.environ.get(key) == "true"
+            else "false"
+        )
+
     # Enable imports only through explicit local configuration.
 
     enabled = (
@@ -486,7 +499,7 @@ def start():
                 "Existing application is not healthy."
             )
 
-        webbrowser.open(FRONTEND_URL)
+        webbrowser.open(FRONTEND_URL.rstrip("/") + "/imports")
 
         log("Existing launcher-owned application reused")
 
@@ -576,7 +589,7 @@ def start():
 
     log("Silent startup completed")
 
-    webbrowser.open(FRONTEND_URL)
+    webbrowser.open(FRONTEND_URL.rstrip("/") + "/imports")
 
 
 

@@ -1,3 +1,4 @@
+
 """Main FastAPI application with local access controls."""
 
 from fastapi import FastAPI, Depends, Request
@@ -27,8 +28,8 @@ from backend.app.routers import (
     deliveries,
     batches,
     imports,
+    whatsapp,
 )
-
 
 
 OPENAPI_TAGS = [
@@ -76,7 +77,16 @@ OPENAPI_TAGS = [
             "API batch execution remains disabled."
         ),
     },
+    {
+        "name": "WhatsApp",
+        "description": (
+            "Protected local WhatsApp connection monitoring "
+            "and authorized test group retrieval. "
+            "Actual message delivery remains disabled."
+        ),
+    },
 ]
+
 
 app = FastAPI(
     title=APP_NAME,
@@ -126,12 +136,14 @@ app.add_middleware(
 )
 
 
+# Public health endpoint
 app.include_router(
     health.router,
     prefix=API_PREFIX,
 )
 
 
+# Protected application routers
 protected_routers = (
     system.router,
     snapshots.router,
@@ -141,9 +153,11 @@ protected_routers = (
     deliveries.router,
     batches.router,
     imports.router,
+    whatsapp.router,
 )
 
 
+# Apply existing API authentication to all protected routers
 for router in protected_routers:
 
     app.include_router(

@@ -1,0 +1,334 @@
+
+"""Read-only WhatsApp connection API for local development."""
+
+import json
+import urllib.request
+from urllib.error import URLError
+
+from fastapi import APIRouter, HTTPException
+
+from src.whatsapp_gateway import WhatsAppGatewayConfig
+
+
+router = APIRouter(
+    prefix="/whatsapp",
+    tags=["WhatsApp"],
+)
+
+SERVICE_URL = "http://127.0.0.1:3100"
+
+
+def service_get(endpoint: str):
+
+    request = urllib.request.Request(
+        url=f"{SERVICE_URL}{endpoint}",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=5,
+        ) as response:
+            return json.loads(
+                response.read().decode("utf-8")
+            )
+
+    except (URLError, OSError, ValueError):
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp service unavailable.",
+        ) from None
+
+
+@router.get("/status")
+def whatsapp_status():
+
+    try:
+        state = service_get("/api/whatsapp/status")
+
+    except HTTPException:
+        return {
+            "reachable": False,
+            "connected": False,
+            "authenticated": False,
+            "status": "unavailable",
+            "sending_enabled": False,
+            "distribution_enabled": False,
+        }
+
+    return {
+        "reachable": True,
+        "connected": (
+            state.get("connected") is True
+            and state.get("status") == "ready"
+        ),
+        "authenticated": (
+            state.get("authenticated") is True
+        ),
+        "status": state.get("status", "unknown"),
+        "sending_enabled": False,
+        "distribution_enabled": False,
+    }
+
+
+@router.get("/groups")
+def whatsapp_groups():
+
+    config = WhatsAppGatewayConfig.from_env()
+
+    state = service_get("/api/whatsapp/status")
+
+    if (
+        state.get("connected") is not True
+        or state.get("status") != "ready"
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp is not ready.",
+        )
+
+    result = service_get("/api/whatsapp/groups")
+
+    allowed = set(config.allowed_group_ids)
+
+    groups = [
+        {
+            "id": group["id"],
+            "name": group["name"],
+        }
+        for group in result.get("groups", [])
+        if group.get("allowlisted") is True
+        and group.get("id") in allowed
+    ]
+
+    return {
+        "success": True,
+        "count": len(groups),
+        "groups": groups,
+        "distribution_enabled": False,
+    }
+
+
+# Controlled fictional report delivery endpoint.
+
+import hashlib
+import os
+
+from pathlib import Path
+from dataclasses import replace
+
+from pydantic import BaseModel, Field, StrictBool
+
+from src.whatsapp_gateway import (
+    dispatch_whatsapp_report,
+    check_service_health,
+    utc_now,
+)
+
+
+class TestDeliveryRequest(BaseModel):
+    group_id: str = Field(
+        min_length=5,
+        max_length=100,
+    )
+
+    approved: StrictBool
+
+    dry_run: StrictBool = True
+
+    caption: str = Field(
+        min_length=1,
+        max_length=500,
+    )
+
+
+@router.post("/test-delivery")
+def test_delivery(payload: TestDeliveryRequest):
+
+    if os.getenv(
+        "INFINITE_TRUSTED_WORKSTATION_MODE"
+    ) != "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Local test delivery is disabled.",
+        )
+
+    if payload.approved is not True:
+        raise HTTPException(
+            status_code=403,
+            detail="Explicit approval is required.",
+        )
+
+    caption = payload.caption.strip()
+
+    if not caption:
+        raise HTTPException(
+            status_code=400,
+            detail="Caption is required.",
+        )
+
+    config = WhatsAppGatewayConfig.from_env()
+
+    allowed_groups = whatsapp_groups()["groups"]
+
+    if payload.group_id not in {
+        group["id"] for group in allowed_groups
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Destination is not authorized.",
+        )
+
+    # Use only the dedicated fictional test image.
+    # Never accept a file path from the browser.
+
+    root = Path(__file__).resolve().parents[3]
+
+    image = (
+        root
+        / "data"
+        / "whatsapp-test-delivery"
+        / "fictional-report.png"
+    )
+
+    if not image.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Fictional test PNG is missing.",
+        )
+
+    if image.resolve() != image:
+        raise HTTPException(
+            status_code=409,
+            detail="Invalid test image location.",
+        )
+
+    content = image.read_bytes()
+
+    if (
+        len(content) <= 8
+        or len(content) > 10 * 1024 * 1024
+        or not content.startswith(
+            bytes([137, 80, 78, 71, 13, 10, 26, 10])
+        )
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid test PNG.",
+        )
+
+    # Stable server-generated key.
+    # Caption changes cannot bypass duplicate protection.
+
+    image_hash = hashlib.sha256(content).hexdigest()
+
+    if image_hash != "0767d26132066c200b9c7c06058998f70d502b04e573efd6ae75105bb656a84b":
+        raise HTTPException(
+            status_code=409,
+            detail="Approved fictional fixture has changed.",
+        )
+
+    delivery_key = (
+        "fictional-dashboard-test-v1-" + image_hash
+    )
+
+    # Live delivery is intentionally disabled at this stage.
+
+    if not payload.dry_run:
+        if (
+            os.getenv(
+                "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED"
+            ) != "true"
+            or not config.gateway_enabled
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Live dashboard test delivery is disabled.",
+            )
+
+        if payload.group_id != "120363414428655832@g.us":
+            raise HTTPException(
+                status_code=403,
+                detail="Only the TEST group is permitted.",
+            )
+
+        caption = "Fictional dashboard delivery test."
+
+    config = replace(
+        config,
+        gateway_enabled=True,
+        max_retries=0,
+    )
+
+    try:
+        health = check_service_health(config)["service"]
+
+        if (
+            health.get("status") != "ready"
+            or health.get("sendingEnabled") is not (not payload.dry_run)
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail="Safe dry-run service is not ready.",
+            )
+
+        result = dispatch_whatsapp_report(
+            delivery_key=delivery_key,
+            group_id=payload.group_id,
+            message="[TEST ONLY] " + caption,
+            generated_at_utc=utc_now().isoformat(),
+            config=config,
+            image_path=str(image),
+            dry_run=payload.dry_run,
+            approved=True,
+            approved_by="Local development operator",
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Test delivery preparation failed.",
+        ) from None
+
+
+    status = result.get("status")
+
+    if payload.dry_run:
+        if (
+            status != "DRY_RUN"
+            or result.get("actual_sent") is not False
+            or result.get("service_accepted") is not True
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="Unexpected dry-run response.",
+            )
+    else:
+        if status == "DUPLICATE_SKIPPED":
+            status = (
+                "ALREADY_SENT"
+                if result.get("actual_sent") is True
+                else "REVIEW_REQUIRED"
+            )
+        elif not (
+            status == "SENT"
+            and result.get("sent_now") is True
+            and result.get("actual_sent") is True
+            and result.get("message_id")
+        ):
+            status = "REVIEW_REQUIRED"
+
+    return {
+        "success": True,
+        "test_only": True,
+        "group_id": payload.group_id,
+        "delivery_status": status,
+        "actual_sent": status in ("SENT", "ALREADY_SENT"),
+        "distribution_enabled": False,
+        "result": result,
+    }

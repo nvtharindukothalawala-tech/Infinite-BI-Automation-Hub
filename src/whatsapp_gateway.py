@@ -159,9 +159,64 @@ def _http_json_request(
     if data is not None:
         headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url=url, data=data, headers=headers, method=method)
+    # Authenticate delivery requests to the local Node.js service.
+    authenticated_delivery = method.upper() == "POST"
+
+    if authenticated_delivery:
+        expected_url = (
+            "http://127.0.0.1:3100/api/whatsapp/test-send"
+        )
+
+        if url != expected_url:
+            raise WhatsAppGatewayError(
+                "Untrusted WhatsApp delivery endpoint."
+            )
+
+        token = os.getenv(
+            "WHATSAPP_INTERNAL_API_TOKEN", ""
+        ).strip()
+
+        if len(token) < 32:
+            raise WhatsAppGatewayError(
+                "Internal WhatsApp API token is unavailable."
+            )
+
+        headers["X-WhatsApp-Token"] = token
+
+    req = urllib.request.Request(
+        url=url,
+        data=data,
+        headers=headers,
+        method=method,
+    )
+
+    class NoRedirectHandler(
+        urllib.request.HTTPRedirectHandler
+    ):
+        def redirect_request(
+            self, req, fp, code, msg,
+            headers, newurl
+        ):
+            return None
+
     try:
-        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        if authenticated_delivery:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                NoRedirectHandler(),
+            )
+
+            response = opener.open(
+                req,
+                timeout=timeout_seconds,
+            )
+        else:
+            response = urllib.request.urlopen(
+                req,
+                timeout=timeout_seconds,
+            )
+
+        with response as resp:
             raw_body = resp.read().decode("utf-8")
             return resp.status, json.loads(raw_body) if raw_body else {}
     except urllib.error.HTTPError as exc:
@@ -252,6 +307,7 @@ def _record_dispatch_log(
                 error_message = excluded.error_message,
                 attempt_count = excluded.attempt_count,
                 updated_at_utc = excluded.updated_at_utc
+                WHERE whatsapp_dispatch_log.actual_sent = 0
             """,
             (
                 idempotency_key,
@@ -288,7 +344,7 @@ def get_dispatch_record(idempotency_key: str, db_path: Path = GATEWAY_LOG_DB) ->
         conn.close()
 
 
-def dispatch_whatsapp_report(
+def _dispatch_whatsapp_report_impl(
     *,
     delivery_key: str,
     group_id: str,
@@ -485,6 +541,214 @@ def dispatch_whatsapp_report(
         attempt_count=max_attempts,
     )
     raise WhatsAppGatewayError(last_error_msg)
+
+
+
+def reserve_live_delivery(config, delivery_key, group_id):
+    init_gateway_db(config.db_path)
+
+    conn = connect_log_db(config.db_path)
+
+    key = f"{delivery_key.strip()}:{group_id.strip()}"
+
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS whatsapp_live_reservations (
+                idempotency_key TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                updated_at_utc TEXT NOT NULL
+            )
+        """)
+
+        existing = conn.execute(
+            """
+            SELECT actual_sent
+            FROM whatsapp_dispatch_log
+            WHERE idempotency_key = ?
+            """,
+            (key,),
+        ).fetchone()
+
+        if existing and existing["actual_sent"] == 1:
+            conn.commit()
+            return False, "ALREADY_SENT"
+
+        reservation = conn.execute(
+            """
+            SELECT status
+            FROM whatsapp_live_reservations
+            WHERE idempotency_key = ?
+            """,
+            (key,),
+        ).fetchone()
+
+        if reservation:
+            conn.commit()
+            return False, reservation["status"]
+
+        now = utc_now().isoformat()
+
+        conn.execute(
+            """
+            INSERT INTO whatsapp_live_reservations
+            VALUES (?, ?, ?, ?)
+            """,
+            (key, "IN_PROGRESS", now, now),
+        )
+
+        conn.commit()
+
+        return True, "IN_PROGRESS"
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+def finalize_live_reservation(config, key, status):
+    conn = connect_log_db(config.db_path)
+
+    try:
+        conn.execute(
+            """
+            UPDATE whatsapp_live_reservations
+            SET status = ?, updated_at_utc = ?
+            WHERE idempotency_key = ?
+            """,
+            (status, utc_now().isoformat(), key),
+        )
+
+        conn.commit()
+
+    finally:
+        conn.close()
+
+
+def dispatch_whatsapp_report(
+    *,
+    delivery_key,
+    group_id,
+    message,
+    generated_at_utc,
+    config,
+    image_path=None,
+    dry_run=True,
+    approved=False,
+    approved_by=None,
+    now_utc=None,
+):
+    if not isinstance(dry_run, bool):
+        raise WhatsAppGatewayError(
+            "dry_run must be an explicit boolean."
+        )
+
+    arguments = dict(
+        delivery_key=delivery_key,
+        group_id=group_id,
+        message=message,
+        generated_at_utc=generated_at_utc,
+        config=config,
+        image_path=image_path,
+        dry_run=dry_run,
+        approved=approved,
+        approved_by=approved_by,
+        now_utc=now_utc,
+    )
+
+    # Dry runs cannot reserve or send live messages.
+    if dry_run:
+        return _dispatch_whatsapp_report_impl(**arguments)
+
+    # Validate before reserving a live delivery.
+    if not config.gateway_enabled:
+        raise WhatsAppGatewayError(
+            "WhatsApp gateway is disabled."
+        )
+
+    if approved is not True or not (
+        isinstance(approved_by, str) and approved_by.strip()
+    ):
+        raise WhatsAppGatewayError(
+            "Explicit delivery approval is required."
+        )
+
+    if group_id.strip() not in config.allowed_group_ids:
+        raise WhatsAppGatewayError(
+            "Destination is not authorized."
+        )
+
+    if not delivery_key.strip() or not message.strip():
+        raise WhatsAppGatewayError(
+            "Delivery key and caption are required."
+        )
+
+    validate_report_freshness(
+        generated_at_utc,
+        config.max_report_age_hours,
+        now_utc,
+    )
+
+    compute_payload_sha256(
+        group_id.strip(),
+        message.strip(),
+        image_path,
+    )
+
+    key = f"{delivery_key.strip()}:{group_id.strip()}"
+
+    reserved, previous_status = reserve_live_delivery(
+        config,
+        delivery_key,
+        group_id,
+    )
+
+    if not reserved:
+        return {
+            "idempotency_key": key,
+            "status": "DUPLICATE_SKIPPED",
+            "service_accepted": False,
+            "actual_sent": previous_status in (
+                "SENT", "ALREADY_SENT"
+            ),
+            "sent_now": False,
+            "previous_status": previous_status,
+            "reason": "Existing delivery reservation; no resend.",
+        }
+
+    try:
+        result = _dispatch_whatsapp_report_impl(**arguments)
+
+        confirmed = (
+            result.get("status") == "SENT"
+            and result.get("actual_sent") is True
+            and bool(result.get("message_id"))
+        )
+
+        finalize_live_reservation(
+            config,
+            key,
+            "SENT" if confirmed else "REVIEW_REQUIRED",
+        )
+
+        result["sent_now"] = confirmed
+
+        return result
+
+    except Exception:
+        finalize_live_reservation(
+            config,
+            key,
+            "REVIEW_REQUIRED",
+        )
+
+        raise
+
 
 
 def main() -> None:

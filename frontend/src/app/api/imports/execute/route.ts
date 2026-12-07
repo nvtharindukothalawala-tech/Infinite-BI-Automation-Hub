@@ -78,7 +78,7 @@ export async function POST(request: NextRequest) {
     request.headers.get("origin") !== getLocalRuntime().frontendOrigin ||
     request.headers.get("host") !== getLocalRuntime().frontendHost ||
     request.headers.get("x-import-request") !== "1" ||
-    request.headers.get("sec-fetch-site") === "cross-site"
+    request.headers.get("sec-fetch-site") !== "same-origin"
   ) {
     return fail("Request rejected.", 403);
   }
@@ -140,9 +140,24 @@ export async function POST(request: NextRequest) {
     return fail("Invalid execution request.", 422);
   }
 
-  if (!verifyOperatorSession(
-    request.cookies.get(COOKIE_NAME)?.value,
-  )) {
+  const localRuntime = getLocalRuntime();
+
+  const trustedLocalWorkstation =
+    process.env.INFINITE_LOCAL_REPORTING_ENABLED === "true" &&
+    process.env.INFINITE_TRUSTED_WORKSTATION_MODE === "true" &&
+    localRuntime.frontendOrigin === "http://127.0.0.1:3000" &&
+    localRuntime.frontendHost === "127.0.0.1:3000" &&
+    request.headers.get("origin") === localRuntime.frontendOrigin &&
+    request.headers.get("host") === localRuntime.frontendHost &&
+    request.headers.get("sec-fetch-site") === "same-origin" &&
+    request.headers.get("x-import-request") === "1";
+
+  if (
+    !trustedLocalWorkstation &&
+    !verifyOperatorSession(
+      request.cookies.get(COOKIE_NAME)?.value,
+    )
+  ) {
     return fail("Operator session expired or unauthorized.", 401);
   }
 

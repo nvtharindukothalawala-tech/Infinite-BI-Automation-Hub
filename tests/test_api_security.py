@@ -219,12 +219,33 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 27
+    assert len(operations) == 30
+
+    expected_whatsapp_operations = {
+        ("/api/whatsapp/status", "get"),
+        ("/api/whatsapp/groups", "get"),
+        ("/api/whatsapp/test-delivery", "post"),
+    }
+
+    actual_whatsapp_operations = {
+        (path, method)
+        for path, method, operation in operations
+        if path.startswith("/api/whatsapp/")
+    }
+
+    assert actual_whatsapp_operations == expected_whatsapp_operations
+
+    for path, method, operation in operations:
+        if (path, method) in expected_whatsapp_operations:
+            assert {"LocalAPIAccess": []} in operation.get(
+                "security", []
+            )
+
 
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 25
+    ) == 28
 
     for path, _, operation in operations:
 
@@ -237,7 +258,25 @@ def test_openapi_documentation(client):
             operation.get("security")
         ) == expected
 
-    assert len(schema["tags"]) == 8
+    assert len(schema["tags"]) == 9
+
+    expected_tags = {
+        "General",
+        "Health",
+        "System",
+        "Snapshots",
+        "Revenue Analytics",
+        "Reports",
+        "Delivery Management",
+        "Batch Processing",
+        "WhatsApp",
+    }
+
+    actual_tags = {
+        tag["name"] for tag in schema["tags"]
+    }
+
+    assert actual_tags == expected_tags
 
     assert schema["components"][
         "securitySchemes"
