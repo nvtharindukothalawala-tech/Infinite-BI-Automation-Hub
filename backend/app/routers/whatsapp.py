@@ -332,3 +332,40 @@ def test_delivery(payload: TestDeliveryRequest):
         "distribution_enabled": False,
         "result": result,
     }
+
+
+@router.get("/history")
+def whatsapp_history():
+    """Return authorized local delivery history."""
+
+    from src.whatsapp_gateway import get_delivery_history
+
+    if (
+        os.getenv("INFINITE_TRUSTED_WORKSTATION_MODE") != "true"
+        or os.getenv("INFINITE_LOCAL_REPORTING_ENABLED") != "true"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Local delivery history is disabled.",
+        )
+
+    config = WhatsAppGatewayConfig.from_env()
+
+    try:
+        history = get_delivery_history(
+            config=config,
+            limit=50,
+        )
+
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Delivery history is unavailable.",
+        ) from None
+
+    return {
+        "success": True,
+        "count": len(history),
+        "history": history,
+        "distribution_enabled": False,
+    }

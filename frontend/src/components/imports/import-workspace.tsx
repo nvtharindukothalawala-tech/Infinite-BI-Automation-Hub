@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { InlineHistory } from "./inline-history";
+import { DeliveryHistory } from "./delivery-history";
 
 import {
   FileSpreadsheet,
@@ -368,6 +369,9 @@ export function ImportWorkspace({
 
   const deliveryTestLock = useRef(false);
 
+  const [deliveryHistoryVersion, setDeliveryHistoryVersion] =
+    useState(0);
+
   const [deliveryResults, setDeliveryResults] = useState<
     Record<string, string>
   >({});
@@ -539,6 +543,7 @@ export function ImportWorkspace({
     } finally {
       deliveryTestLock.current = false;
       setDeliveryTesting(false);
+      setDeliveryHistoryVersion(previous => previous + 1);
     }
   }
 
@@ -854,6 +859,7 @@ export function ImportWorkspace({
 
 
               <div className="space-y-1 border-t border-slate-200 pt-3"><h3 className="text-sm font-semibold">Delivery activity</h3>{groups.length ? groups.map(group=><div key={group} className="flex justify-between gap-2 text-xs"><span className="break-all">{groupNames[group] || "Test group"}</span><span className="shrink-0 text-slate-500">{deliveryResults[group] || (plan.includes(group) ? "Planned - not sent" : "Waiting")}</span></div>):<p className="text-xs text-slate-500">No destinations selected.</p>}</div>
+              <DeliveryHistory refreshKey={deliveryHistoryVersion} />
               {execution && files.sales && files.returns && <DemoWhatsAppShare key={execution.batch_id} execution={execution} sales={files.sales} returns={files.returns}/>}
             </section>
           <section className="rounded-xl border border-slate-200 bg-white p-4"><h2 className="mb-3 font-bold">Report downloads</h2><div className="grid grid-cols-2 gap-2">{([ ["formula","Formula Excel"],["values","Values Excel"],["png","Download PNG"] ] as const).map(([kind,label])=>execution?<a key={kind} href={reportUrl(execution,kind)} className="rounded-lg border border-emerald-600 p-3 text-center text-sm font-semibold text-emerald-800">{label}</a>:<span key={kind} className="rounded-lg bg-slate-100 p-3 text-center text-sm text-slate-400">{label}</span>)}</div></section>

@@ -751,6 +751,170 @@ def dispatch_whatsapp_report(
 
 
 
+
+def get_delivery_history(
+    config: WhatsAppGatewayConfig,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Read authorized delivery records without modifying SQLite."""
+
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("History limit must be between 1 and 100.")
+
+    allowed = tuple(set(config.allowed_group_ids))
+
+    if not allowed:
+        return []
+
+    path = Path(config.db_path).resolve()
+
+    if not path.is_file():
+        return []
+
+    conn = sqlite3.connect(
+        path.as_uri() + "?mode=ro",
+        uri=True,
+        timeout=5,
+    )
+
+    conn.row_factory = sqlite3.Row
+
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'table'"
+            )
+        }
+
+        if "whatsapp_dispatch_log" not in tables:
+            return []
+
+        placeholders = ",".join("?" for _ in allowed)
+
+        rows = conn.execute(
+            f"""
+            SELECT idempotency_key,
+                   group_id,
+                   status,
+                   dry_run,
+                   actual_sent,
+                   message_id,
+                   attempt_count,
+                   updated_at_utc
+            FROM whatsapp_dispatch_log
+            WHERE group_id IN ({placeholders})
+            """,
+            allowed,
+        ).fetchall()
+
+        records = {
+            row["idempotency_key"]: dict(row)
+            for row in rows
+        }
+
+        reservations = {}
+
+        if "whatsapp_live_reservations" in tables:
+            for row in conn.execute(
+                """
+                SELECT idempotency_key,
+                       status,
+                       updated_at_utc
+                FROM whatsapp_live_reservations
+                """
+            ):
+                key = row["idempotency_key"]
+                group_id = key.rsplit(":", 1)[-1]
+
+                if group_id in allowed:
+                    reservations[key] = dict(row)
+
+        history = []
+
+        for key in records.keys() | reservations.keys():
+            record = records.get(key)
+            reservation = reservations.get(key)
+
+            group_id = (
+                record["group_id"]
+                if record
+                else key.rsplit(":", 1)[-1]
+            )
+
+            status = record["status"] if record else "REVIEW_REQUIRED"
+
+            actual_sent = bool(
+                record
+                and record["actual_sent"] == 1
+                and record["message_id"]
+                and record["dry_run"] == 0
+                and record["status"] == "SENT"
+            )
+
+            dry_run = bool(record and record["dry_run"])
+
+            updated = record["updated_at_utc"] if record else ""
+
+            if reservation:
+                dry_run = False
+                reservation_status = reservation["status"]
+
+                updated = max(
+                    updated,
+                    reservation["updated_at_utc"],
+                )
+
+                if reservation_status == "SENT" and actual_sent:
+                    status = "SENT"
+
+                elif reservation_status == "IN_PROGRESS":
+                    status = "IN_PROGRESS"
+                    actual_sent = False
+
+                else:
+                    status = "REVIEW_REQUIRED"
+                    actual_sent = False
+
+            elif status == "SENT" and not actual_sent:
+                status = "REVIEW_REQUIRED"
+
+            history.append({
+                "history_id": hashlib.sha256(
+                    key.encode("utf-8")
+                ).hexdigest(),
+                "destination_label": (
+                    "TEST"
+                    if len(allowed) == 1
+                    else "Authorized test group"
+                ),
+                "status": status,
+                "dry_run": dry_run,
+                "actual_sent": actual_sent,
+                "attempt_count": (
+                    record["attempt_count"] if record else 0
+                ),
+                "updated_at_utc": updated,
+            })
+
+        history.sort(
+            key=lambda item: (
+                item["updated_at_utc"],
+                item["history_id"],
+            ),
+            reverse=True,
+        )
+
+        return history[:limit]
+
+    finally:
+        conn.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Controlled WhatsApp gateway CLI (dev/test).")
     parser.add_argument("--health", action="store_true", help="Check local WhatsApp service health.")

@@ -131,7 +131,7 @@ function initWhatsAppClient() {
         }),
         puppeteer: {
             executablePath: chromePath,
-            headless: true,
+            headless: process.env.WHATSAPP_VISIBLE_BROWSER !== "true",
             args: [
                 "--no-sandbox",
                 "--disable-setuid-sandbox",

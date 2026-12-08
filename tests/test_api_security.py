@@ -219,12 +219,13 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 30
+    assert len(operations) == 31
 
     expected_whatsapp_operations = {
         ("/api/whatsapp/status", "get"),
         ("/api/whatsapp/groups", "get"),
         ("/api/whatsapp/test-delivery", "post"),
+        ("/api/whatsapp/history", "get"),
     }
 
     actual_whatsapp_operations = {
@@ -245,7 +246,7 @@ def test_openapi_documentation(client):
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 28
+    ) == 29
 
     for path, _, operation in operations:
 
