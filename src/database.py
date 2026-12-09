@@ -1,4 +1,4 @@
-﻿"""Central SQLite analytics database engine."""
+"""Central SQLite analytics database engine."""
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -9,7 +9,7 @@ import sqlite3
 
 import pandas as pd
 
-from src.ingestion import RAW_DIR, load_sales, load_returns
+from src.ingestion import RAW_DIR, load_sales, load_returns, load_sales_with_vat
 from src.cleaning import clean_sales, clean_returns
 from src.mapping import (
     CONFIG_PATH,
@@ -92,6 +92,14 @@ def initialize_database(connection):
     )
 
     connection.executescript(schema)
+    # Add nullable fields to legacy databases. NULL means unknown, never zero.
+    # Serialize the inspection and ALTER operations to avoid concurrent migration races.
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(fact_sales)")}
+        for column in ("vat_amount_cents", "sales_including_vat_cents"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE fact_sales ADD COLUMN {column} INTEGER")
 
 
 def get_entity_id(connection, row):
@@ -181,6 +189,8 @@ def insert_sales(connection, run_id, sales):
             float(row["Sold Qty"]),
             money_to_cents(row["Sales Amount"]),
             money_to_cents(row["Cost Amount"]),
+            money_to_cents(row["VAT Amount"]) if "VAT Amount" in row else None,
+            money_to_cents(row["Total (incl. VAT)"]) if "Total (incl. VAT)" in row else None,
         ))
 
     connection.executemany(
@@ -198,9 +208,11 @@ def insert_sales(connection, run_id, sales):
             payment_method,
             sold_qty,
             sales_amount_cents,
-            cost_amount_cents
+            cost_amount_cents,
+            vat_amount_cents,
+            sales_including_vat_cents
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         records,
     )
@@ -261,7 +273,7 @@ def insert_returns(connection, run_id, returns):
     )
 
 
-def reconcile_database(connection, run_id, sales, returns):
+def reconcile_database(connection, run_id, sales, returns, *, allow_legacy_vat=False):
     """Verify database rows and financial amounts."""
 
     sales_result = connection.execute(
@@ -322,6 +334,23 @@ def reconcile_database(connection, run_id, sales, returns):
             "Returns quantity reconciliation failed."
         )
 
+    vat_rows = connection.execute(
+        "SELECT vat_amount_cents, sales_including_vat_cents FROM fact_sales "
+        "WHERE run_id = ? ORDER BY source_line_no", (run_id,)
+    ).fetchall()
+    vat_rows = [tuple(row) for row in vat_rows]
+    if "VAT Amount" in sales.columns and "Total (incl. VAT)" in sales.columns:
+        expected_vat = [
+            (money_to_cents(vat), money_to_cents(inclusive))
+            for vat, inclusive in sales[["VAT Amount", "Total (incl. VAT)"]].itertuples(index=False, name=None)
+        ]
+        if vat_rows != expected_vat and not (
+            allow_legacy_vat and all(row == (None, None) for row in vat_rows)
+        ):
+            raise DatabaseError("VAT database reconciliation failed.")
+    elif any(row != (None, None) for row in vat_rows):
+        raise DatabaseError("Unexpected VAT values in legacy snapshot.")
+
     violations = connection.execute(
         "PRAGMA foreign_key_check"
     ).fetchall()
@@ -356,7 +385,7 @@ def load_database(
     config = load_mapping_config(mapping_path)
 
     original_sales = clean_sales(
-        load_sales(sales_path)
+        load_sales_with_vat(sales_path)
     )
 
     original_returns = clean_returns(
@@ -369,7 +398,9 @@ def load_database(
     verify_reconciliation(
         original_sales,
         sales,
-        ["Sales Amount", "Cost Amount", "Sold Qty"],
+        ["Sales Amount", "Cost Amount", "Sold Qty"] + [
+            field for field in ("VAT Amount", "Total (incl. VAT)") if field in sales.columns
+        ],
     )
 
     verify_reconciliation(
@@ -414,6 +445,7 @@ def load_database(
                     run_id,
                     sales,
                     returns,
+                    allow_legacy_vat=True,
                 )
 
                 connection.commit()

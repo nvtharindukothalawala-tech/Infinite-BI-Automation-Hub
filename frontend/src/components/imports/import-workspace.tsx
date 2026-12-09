@@ -51,6 +51,7 @@ type ExecutionResult = {
   sales_rows: number;
   returns_rows: number;
   report_count: number;
+  financial_review_only?: true;
 };
 
 function reportUrl(result: ExecutionResult, kind: "image" | "png" | "formula" | "values") {
@@ -419,7 +420,11 @@ export function ImportWorkspace({
     useState<ValidationResult | null>(null);
 
 
+  const reviewOnly = execution?.financial_review_only === true ||
+    result?.warnings.includes("Financial review only - distribution prohibited.") === true;
+
   async function sendReport() {
+    if (reviewOnly) return;
     if (deliveryTestLock.current || !whatsappConnected || !reportSendingEnabled || !execution || previewFailed || !groups.length || busy || executing || !caption.trim() || groups.some(id => !reportGroups.includes(id))) return;
     const selected = [...groups];
     const report = execution;
@@ -553,7 +558,7 @@ export function ImportWorkspace({
         data.validation.mapping_issues.length !== 0
       ) {
         record("Validation blocked processing");
-        setError(data.validation.warnings.find((warning: string) => warning.startsWith("Sales export has no transactions")) || "Validation requires review. No reports were generated.");
+        setError(data.validation.warnings.find((warning: string) => warning.startsWith("Sales export has no transactions") || warning.startsWith("VAT review requires")) || "Validation requires review. No reports were generated.");
         return;
       }
 
@@ -629,7 +634,7 @@ export function ImportWorkspace({
 
   const clock = now ? new Intl.DateTimeFormat("en-LK", { timeZone: "Asia/Colombo", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true }).format(now) : "--:--:--";
   const clockDate = now ? new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Colombo", dateStyle: "medium" }).format(now) : "";
-  const status = execution ? "Ready" : outcomeUnknown ? "Review batch history" : executing ? "Generating" : busy ? "Validating" : result ? "Review required" : "Waiting";
+  const status = execution ? (reviewOnly ? "Review only" : "Ready") : outcomeUnknown ? "Review batch history" : executing ? "Generating" : busy ? "Validating" : result ? "Review required" : "Waiting";
   return (
     <div id="infinite-report-workspace" className="min-h-full bg-slate-100 text-slate-900">
       <header className="flex flex-wrap items-center justify-between gap-3 bg-[#102b50] px-5 py-3 text-white">
@@ -725,12 +730,13 @@ export function ImportWorkspace({
               <textarea id="whatsapp-caption" value={caption} maxLength={500} rows={2} disabled={busy || deliveryTesting} onChange={event=>{setCaption(event.target.value);savePreferences(options,groups,event.target.value);}} className="w-full rounded-lg border border-slate-300 p-2 text-sm"/>
               <div className="rounded-lg bg-slate-100 p-3 text-sm"><p className="font-semibold">{execution ? `Daily revenue report · ${execution.report_date}.png` : "Report attachment pending"}</p><p className="mt-2 whitespace-pre-wrap break-words">{caption}</p></div>
               <p id="report-send-approval" className="text-xs text-slate-600">By clicking Send PNG, you confirm the SOP export has been checked, the selected recipients and internal sharing of this development-marked report are company-approved, and the report has not already been shared manually.</p>
-              <button type="button" aria-describedby="report-send-approval" disabled={!execution || previewFailed || !groups.length || busy || executing || deliveryTesting || !whatsappConnected || !reportSendingEnabled || !caption.trim() || groups.some(id=>!reportGroups.includes(id))} onClick={()=>void sendReport()} className="w-full rounded-lg bg-emerald-700 p-3 text-sm font-semibold text-white disabled:opacity-40">{deliveryTesting ? "Sending report..." : "Send PNG to Selected Groups"}</button>
-              {!reportSendingEnabled && <p className="text-xs text-slate-500">Direct report sending is disabled. Manual sharing remains available.</p>}
+              <button type="button" aria-describedby="report-send-approval" disabled={reviewOnly || !execution || previewFailed || !groups.length || busy || executing || deliveryTesting || !whatsappConnected || !reportSendingEnabled || !caption.trim() || groups.some(id=>!reportGroups.includes(id))} onClick={()=>void sendReport()} className="w-full rounded-lg bg-emerald-700 p-3 text-sm font-semibold text-white disabled:opacity-40">{deliveryTesting ? "Sending report..." : "Send PNG to Selected Groups"}</button>
+              {reviewOnly && <p role="status" className="rounded-md bg-amber-50 p-2 text-sm font-semibold text-amber-900">Financial review only. Bill policy and source completeness require approval. Sharing is disabled; downloads are for review only.</p>}
+              {!reviewOnly && !reportSendingEnabled && <p className="text-xs text-slate-500">Direct report sending is disabled. Manual sharing remains available.</p>}
               {whatsappConnected && !reportGroups.length && <p className="text-xs text-slate-500">No company-approved report destinations configured.</p>}
               <div className="space-y-1 border-t border-slate-200 pt-3"><h3 className="text-sm font-semibold">Delivery activity</h3>{groups.length ? groups.map(group=><div key={group} className="flex justify-between gap-2 text-xs"><span className="break-all">{groupNames[group]}</span><span className="text-right text-slate-500">{deliveryResults[group] || "Ready"}</span></div>):<p className="text-xs text-slate-500">No destinations selected.</p>}</div>
               <DeliveryHistory refreshKey={deliveryHistoryVersion} />
-              {execution && files.sales && files.returns && <DemoWhatsAppShare key={execution.batch_id} execution={execution} sales={files.sales} returns={files.returns} deliveryBusy={deliveryTesting}/>}
+              {!reviewOnly && execution && files.sales && files.returns && <DemoWhatsAppShare key={execution.batch_id} execution={execution} sales={files.sales} returns={files.returns} deliveryBusy={deliveryTesting}/>}
             </section>
           <section className="rounded-xl border border-slate-200 bg-white p-4"><h2 className="mb-3 font-bold">Report downloads</h2><div className="grid grid-cols-2 gap-2">{([ ["formula","Formula Excel"],["values","Values Excel"],["png","Download PNG"] ] as const).map(([kind,label])=>execution?<a key={kind} href={reportUrl(execution,kind)} className="rounded-lg border border-emerald-600 p-3 text-center text-sm font-semibold text-emerald-800">{label}</a>:<span key={kind} className="rounded-lg bg-slate-100 p-3 text-center text-sm text-slate-400">{label}</span>)}</div></section>
           {result && <details className="rounded-xl border border-slate-200 bg-white p-3" open={result.status!=="VALIDATED"}><summary className="cursor-pointer text-sm font-semibold">Validation details</summary><div className="mt-2 space-y-1 text-xs"><p>Report-day sales: {result.sales.report_day_rows} · Returns: {result.returns.report_day_rows}</p><p>Summary rows removed: {result.summary_rows_removed} · VAT columns excluded: {result.excluded_sales_columns.length}</p><p>Mapping approval: {result.mapping_approval}</p><p>Mapping issues: {result.mapping_issues.length}</p>{result.mapping_issues.map(issue=><p key={`${issue.dataset}-${issue.location}`}>{issue.dataset}: {issue.location} · {issue.status} · {issue.transaction_count}</p>)}{result.warnings.map(warning=><p key={warning} className="text-amber-800">{warning}</p>)}</div></details>}

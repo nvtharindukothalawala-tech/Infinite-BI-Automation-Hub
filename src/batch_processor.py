@@ -32,6 +32,9 @@ from src.database import (
 from src.mapping import CONFIG_PATH
 from src.excel_report import generate_reports
 from src.image_report import generate_image
+from src.financial_review_integration import (
+    review_enabled, require_vat_source, generate_batch_review,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,6 +132,7 @@ def process_batch(
     require_confirmation=False,
 ):
 
+    financial_review = review_enabled()
     detected = scan_incoming(incoming_dir)
 
     sales_path, returns_path = select_dump_pair(
@@ -210,6 +214,9 @@ def process_batch(
         "export_captured_at": None,
     }
 
+    if financial_review:
+        manifest["financial_review_only"] = True
+        manifest["financial_basis"] = "VAT_INCLUSIVE_PROVISIONAL_BILL_POLICY"
     save_manifest(manifest_path, manifest)
 
     try:
@@ -246,6 +253,9 @@ def process_batch(
             )
 
             print("Batch confirmation archive: PASSED")
+
+        if financial_review:
+            require_vat_source(archived_sales)
 
         result = load_database(
             sales_path=archived_sales,
@@ -284,33 +294,33 @@ def process_batch(
         print("Snapshot ID:", run_id)
         print("Database status:", result["status"])
 
-        # Generate both Excel report versions.
-        generate_reports(
-            run_id,
-            validation["report_date"],
-        )
-
-        # Generate PNG image.
-        image_path = generate_image(
-            run_id,
-            validation["report_date"],
-        )
-
-        prefix = (
-            f"daily_update_"
-            f"{validation['report_date']}"
-            f"_run_{run_id}"
-        )
-
-        report_paths = [
-            ROOT / "output/reports" / f"{prefix}.xlsx",
-            ROOT / "output/reports" / f"{prefix}_values.xlsx",
-            Path(image_path),
-        ]
-
         report_archive = batch_dir / "reports"
-
         report_archive.mkdir(exist_ok=False)
+
+        if financial_review:
+            with closing(connect_database()) as original:
+                original.execute("PRAGMA query_only = ON")
+                original.execute("BEGIN")
+                report_paths = generate_batch_review(
+                    original, run_id, validation["report_date"],
+                    (archived_sales, archived_returns, archived_mapping),
+                    report_archive,
+                )
+            print("FINANCIAL REVIEW ONLY: VAT-inclusive revenue, provisional bills and ATV.")
+        else:
+            # Preserve the existing legacy generation path.
+            generate_reports(run_id, validation["report_date"])
+            image_path = generate_image(run_id, validation["report_date"])
+            prefix = (
+                f"daily_update_"
+                f"{validation['report_date']}"
+                f"_run_{run_id}"
+            )
+            report_paths = [
+                ROOT / "output/reports" / f"{prefix}.xlsx",
+                ROOT / "output/reports" / f"{prefix}_values.xlsx",
+                Path(image_path),
+            ]
 
         for path in report_paths:
 
@@ -322,11 +332,16 @@ def process_batch(
 
             digest = file_hash(path)
 
-            archived_report = copy_verified(
-                path,
-                report_archive / path.name,
-                digest,
-            )
+            if financial_review:
+                if path.parent.resolve() != report_archive.resolve():
+                    raise BatchProcessingError("Invalid financial review output directory.")
+                archived_report = path
+            else:
+                archived_report = copy_verified(
+                    path,
+                    report_archive / path.name,
+                    digest,
+                )
 
             manifest["reports"].append({
                 "filename": path.name,

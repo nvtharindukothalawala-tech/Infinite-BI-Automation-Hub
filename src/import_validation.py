@@ -8,11 +8,13 @@ import hashlib
 from src.ingestion import (
     read_excel_dump,
     load_sales,
+    load_sales_with_vat,
     load_returns,
     EXCLUDED_SALES_COLUMNS,
 )
 
 from src.cleaning import clean_sales, clean_returns
+from src.financial_review_integration import review_enabled, REVIEW_NOTICE
 
 from src.mapping import (
     CONFIG_PATH,
@@ -108,7 +110,13 @@ def validate_import(
         if column in raw_sales.columns
     ]
 
-    sales = clean_sales(load_sales(sales_path))
+    review = review_enabled()
+    missing_vat = [column for column in EXCLUDED_SALES_COLUMNS if column not in raw_sales.columns]
+    if review and not missing_vat:
+        sales = clean_sales(load_sales_with_vat(sales_path))
+        excluded_columns = []
+    else:
+        sales = clean_sales(load_sales(sales_path))
     returns = clean_returns(load_returns(returns_path))
 
     if sales.empty:
@@ -154,7 +162,9 @@ def validate_import(
         verify_reconciliation(
             sales,
             mapped_sales,
-            ["Sales Amount", "Cost Amount", "Sold Qty"],
+            ["Sales Amount", "Cost Amount", "Sold Qty"] + [
+                column for column in EXCLUDED_SALES_COLUMNS if column in sales.columns
+            ],
         )
 
         verify_reconciliation(
@@ -169,6 +179,11 @@ def validate_import(
     warnings = [
         "Source export completeness is not verified."
     ]
+    if review:
+        warnings.append(REVIEW_NOTICE)
+        if missing_vat:
+            warnings.append("VAT review requires both VAT Amount and Total (incl. VAT) columns. Re-export sales.")
+            reconciled = False
     if missing:
         warnings.append(comparison_coverage_message(missing))
 
@@ -192,7 +207,7 @@ def validate_import(
     return {
         "report_date": selected_date.isoformat(),
         "status": (
-            "VALIDATED" if not issues and not missing else "REVIEW_REQUIRED"
+            "VALIDATED" if not issues and not missing and reconciled else "REVIEW_REQUIRED"
         ),
         "sales": sales_summary,
         "returns": returns_summary,

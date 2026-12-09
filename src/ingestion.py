@@ -196,6 +196,20 @@ def load_sales(path: Path = RAW_DIR / "sales.xlsx") -> pd.DataFrame:
     return prepared
 
 
+def load_sales_with_vat(path: Path = RAW_DIR / "sales.xlsx") -> pd.DataFrame:
+    """Preserve explicit VAT fields when present; legacy exports remain readable."""
+    from src.import_preparation import prepare_sales_rows
+
+    dataframe = read_excel_dump(path)
+    present = [column for column in EXCLUDED_SALES_COLUMNS if column in dataframe.columns]
+    if present and len(present) != len(EXCLUDED_SALES_COLUMNS):
+        raise SchemaValidationError("Sales export must contain both VAT fields or neither.")
+    expected = SALES_COLUMNS + present
+    dataframe = validate_schema(dataframe, expected, "Sales")
+    prepared, _ = prepare_sales_rows(dataframe)
+    return prepared
+
+
 def load_returns(
     path: Path = RAW_DIR / "returns.xlsx",
 ) -> pd.DataFrame:

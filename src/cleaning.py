@@ -1,4 +1,4 @@
-﻿"""Data cleaning and validation engine."""
+"""Data cleaning and validation engine."""
 
 from datetime import date, datetime
 from numbers import Real
@@ -6,7 +6,7 @@ import math
 
 import pandas as pd
 
-from src.ingestion import load_sales, load_returns
+from src.ingestion import load_sales, load_returns, EXCLUDED_SALES_COLUMNS
 
 
 SALES_NUMERIC_COLUMNS = [
@@ -203,6 +203,18 @@ def clean_sales(dataframe):
         SALES_NUMERIC_COLUMNS,
         "Sales",
     )
+
+    vat_fields = [field for field in EXCLUDED_SALES_COLUMNS if field in df.columns]
+    if vat_fields:
+        if len(vat_fields) != len(EXCLUDED_SALES_COLUMNS):
+            raise DataQualityError("Both VAT fields are required together.")
+        df = convert_numeric_fields(df, vat_fields, "Sales")
+        from decimal import Decimal, ROUND_HALF_UP
+        def cents(value):
+            return int((Decimal(str(value)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        for amount, vat, inclusive in df[["Sales Amount", *vat_fields]].itertuples(index=False, name=None):
+            if cents(amount) + cents(vat) != cents(inclusive):
+                raise DataQualityError("Sales Amount + VAT Amount does not match Total (incl. VAT). Review source rounding or adjustments.")
 
     if len(df) != len(dataframe):
         raise DataQualityError(

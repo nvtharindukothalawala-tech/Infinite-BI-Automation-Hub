@@ -208,6 +208,8 @@ def execute_import(
                     "report_count": len(manifest["reports"]),
                     "report_status": manifest["report_status"],
                 })
+                if manifest.get("financial_review_only") is True:
+                    state["financial_review_only"] = True
 
                 save_json_atomic(
                     processing_path,

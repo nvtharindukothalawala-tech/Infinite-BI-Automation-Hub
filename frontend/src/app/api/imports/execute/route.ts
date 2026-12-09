@@ -49,6 +49,7 @@ const executionSchema = z.object({
     returns_rows: z.number().int().nonnegative(),
     report_count: z.literal(3),
     report_status: z.literal("DEVELOPMENT ONLY"),
+    financial_review_only: z.literal(true).optional(),
     distribution_enabled: z.literal(false),
   }),
 });

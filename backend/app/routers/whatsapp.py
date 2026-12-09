@@ -402,6 +402,8 @@ class ReportDeliveryRequest(BaseModel):
 
 @router.post("/report-delivery")
 def report_delivery(payload: ReportDeliveryRequest):
+    if os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true":
+        raise HTTPException(403, "Delivery is disabled during financial review testing.")
     if any(os.getenv(key) != "true" for key in (
         "INFINITE_TRUSTED_WORKSTATION_MODE",
         "INFINITE_LOCAL_REPORTING_ENABLED",
@@ -433,6 +435,9 @@ def report_delivery(payload: ReportDeliveryRequest):
         _, manifest, report = get_report_context(payload.report_date)
         if manifest.get("status") != "COMPLETED" or report["batch_id"] != payload.batch_id:
             raise HTTPException(409, "Report batch changed. Generate or open the latest report.")
+        # Review reports must never enter the live delivery path, even after restart.
+        if manifest.get("financial_review_only", False) is not False:
+            raise HTTPException(403, "Financial review reports are not approved for distribution.")
         # Use the archived completion timestamp, never the time of this send.
         completed = manifest["completed_at_utc"]
         validate_report_freshness(completed, config.max_report_age_hours)

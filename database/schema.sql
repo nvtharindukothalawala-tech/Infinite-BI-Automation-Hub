@@ -1,4 +1,4 @@
-﻿PRAGMA foreign_keys = ON;
+PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS pipeline_runs (
     run_id INTEGER PRIMARY KEY,
@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS fact_sales (
     sold_qty REAL NOT NULL,
     sales_amount_cents INTEGER NOT NULL,
     cost_amount_cents INTEGER NOT NULL,
+    vat_amount_cents INTEGER,
+    sales_including_vat_cents INTEGER,
     UNIQUE (run_id, source_line_no)
 );
 
