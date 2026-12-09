@@ -33,6 +33,8 @@ const deliveryRoot = path.resolve(
     "whatsapp-test-delivery"
 );
 
+const reportDeliveryRoot = path.resolve(__dirname, "..", "data", "whatsapp-report-delivery");
+
 function authorizeDelivery(req, res, next) {
     const supplied = Buffer.from(
         String(req.get("X-WhatsApp-Token") || ""),
@@ -74,6 +76,12 @@ const allowedTestGroups = new Set(
         .filter((id) => id.endsWith("@g.us"))
 );
 
+const reportSendingEnabled = process.env.WHATSAPP_REPORT_SEND_ENABLED === "true";
+const allowedReportGroups = new Set(
+    String(process.env.WHATSAPP_ALLOWED_REPORT_GROUPS || "").split(",")
+        .map(id => id.trim()).filter(id => id.endsWith("@g.us") && !allowedTestGroups.has(id))
+);
+
 app.disable("x-powered-by");
 app.use(express.json({ limit: "64kb" }));
 
@@ -100,6 +108,8 @@ const state = {
 };
 
 let client = null;
+let shuttingDown = false;
+let activeDeliveries = 0;
 
 process.on("unhandledRejection", (reason) => {
     const message = reason && reason.message ? reason.message : String(reason);
@@ -333,7 +343,7 @@ app.get("/api/whatsapp/groups", async (req, res) => {
                     id,
                     name: chat.name || "(Unnamed Group)",
                     participantCount: Array.isArray(chat.participants) ? chat.participants.length : null,
-                    allowlisted: Boolean(id && allowedTestGroups.has(id))
+                    allowlisted: Boolean(id && (allowedTestGroups.has(id) || allowedReportGroups.has(id)))
                 };
             })
             .filter((group) => !search || group.name.toLowerCase().includes(search))
@@ -358,6 +368,9 @@ app.post(
     "/api/whatsapp/test-send",
     authorizeDelivery,
     async (req, res) => {
+    if (shuttingDown) return res.status(503).json({ success: false, message: "Service is stopping." });
+    activeDeliveries += 1;
+    try {
 
     if (req.body?.dryRun !== true && req.body?.dryRun !== false) {
         return res.status(400).json({
@@ -383,10 +396,10 @@ app.post(
 
     const { groupId, message, imagePath, dryRun = true } = req.body || {};
 
-    if (!groupId || typeof groupId !== "string" || !allowedTestGroups.has(groupId.trim())) {
+    if (!groupId || typeof groupId !== "string" || !(allowedTestGroups.has(groupId.trim()) || allowedReportGroups.has(groupId.trim()))) {
         return res.status(403).json({
             success: false,
-            message: "Target groupId is not in WHATSAPP_ALLOWED_TEST_GROUPS."
+            message: "Target group is not authorized."
         });
     }
 
@@ -399,15 +412,38 @@ app.post(
     }
 
     let verifiedImage = null;
+    let isReportImage = false;
+    if (!imagePath && !allowedTestGroups.has(groupId.trim())) {
+        return res.status(403).json({ success: false, message: "A verified report PNG is required." });
+    }
 
     if (imagePath) {
         try {
-            const root = fs.realpathSync(deliveryRoot);
-
-            const resolved = fs.realpathSync(
-                path.resolve(String(imagePath))
-            );
-
+            const resolved = fs.realpathSync(path.resolve(String(imagePath)));
+            function within(rootPath) {
+                if (!fs.existsSync(rootPath)) return null;
+                const root = fs.realpathSync(rootPath);
+                if (path.relative(rootPath, root) !== "") return null;
+                const relative = path.relative(root, resolved);
+                return relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative) ? root : null;
+            }
+            const reportRoot = within(reportDeliveryRoot);
+            isReportImage = Boolean(reportRoot);
+            const root = reportRoot || within(deliveryRoot);
+            if (!root) throw new Error("Invalid image location.");
+            if (isReportImage) {
+                if (!reportSendingEnabled || dryRun !== false || !allowedReportGroups.has(groupId.trim())) {
+                    return res.status(403).json({ success: false, message: "Report sending or destination not approved." });
+                }
+                // Only files staged by the report API, named by their SHA-256.
+                const relativeParts = path.relative(root, resolved).split(path.sep);
+                if (relativeParts.length !== 2 || !relativeParts[0].startsWith("report-") || !/^[a-f0-9]{64}\.png$/.test(relativeParts[1])) throw new Error("Invalid staged report.");
+                // Verify the group still exists and is not named TEST.
+                const chat = await client.getChatById(groupId.trim());
+                if (!chat || !chat.isGroup || String(chat.name || "").trim().toLowerCase() === "test") return res.status(403).json({ success: false, message: "Test or unavailable destination." });
+            } else if (!allowedTestGroups.has(groupId.trim())) {
+                return res.status(403).json({ success: false, message: "Test attachment requires a test destination." });
+            }
             const relative = path.relative(root, resolved);
 
             if (
@@ -440,12 +476,13 @@ app.post(
                 throw new Error("Invalid PNG format.");
             }
 
+            if (isReportImage && crypto.createHash("sha256").update(bytes).digest("hex") + ".png" !== path.basename(resolved)) throw new Error("Report integrity mismatch.");
             verifiedImage = bytes;
 
         } catch {
             return res.status(400).json({
                 success: false,
-                message: "Only approved test PNG files are accepted."
+                message: "Only verified PNG files are accepted."
             });
         }
     }
@@ -468,7 +505,7 @@ app.post(
             const media = new MessageMedia(
                 "image/png",
                 verifiedImage.toString("base64"),
-                "daily-revenue-test.png"
+                isReportImage ? "daily-revenue-report.png" : "daily-revenue-test.png"
             );
             sentMsg = await client.sendMessage(groupId.trim(), media, { caption: cleanMessage });
         } else {
@@ -490,6 +527,9 @@ app.post(
             sent: false,
             message: `Send failed: ${err.message}`
         });
+    }
+    } finally {
+        activeDeliveries -= 1;
     }
 });
 
@@ -534,6 +574,13 @@ const server = app.listen(PORT, HOST, () => {
 });
 
 async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    while (activeDeliveries > 0) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    state.connected = false;
+    state.status = "stopping";
     console.log("\nShutting down WhatsApp service...");
     if (client) {
         try {
@@ -547,3 +594,19 @@ async function shutdown() {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+// One-time shutdown signal from the local desktop launcher. No new HTTP API.
+const stopFile = process.env.INFINITE_WHATSAPP_STOP_FILE;
+if (stopFile) {
+    const runtimeRoot = path.resolve(__dirname, "..", "data", "runtime");
+    if (path.dirname(path.resolve(stopFile)) !== runtimeRoot || !/^whatsapp-stop-[a-f0-9]{32}$/.test(path.basename(stopFile))) {
+        throw new Error("Invalid desktop launcher shutdown marker.");
+    }
+    const timer = setInterval(() => {
+        if (fs.existsSync(stopFile)) {
+            clearInterval(timer);
+            void shutdown();
+        }
+    }, 500);
+    timer.unref();
+}

@@ -3,6 +3,9 @@
 import argparse
 import ctypes
 import json
+import hashlib
+import secrets
+import re
 import os
 import subprocess
 import sys
@@ -39,6 +42,48 @@ ENV_FILE = FRONTEND / ".env.local"
 BACKEND_PORT = 8000
 
 FRONTEND_PORT = 3000
+WHATSAPP_PORT = 3100
+WHATSAPP_URL = "http://127.0.0.1:3100"
+WHATSAPP_DIR = ROOT / "whatsapp-service"
+WHATSAPP_BOOTSTRAP = WHATSAPP_DIR / "start-local.js"
+
+
+def whatsapp_config_path():
+    workspace = hashlib.sha256(os.path.normcase(str(ROOT.resolve())).encode()).hexdigest()[:16]
+    return Path(os.environ["LOCALAPPDATA"]) / "InfiniteBI" / workspace / "whatsapp.json"
+
+
+def configure_whatsapp_environment(environment):
+    """Use a single local destination configuration for all three processes."""
+    path = whatsapp_config_path()
+    config = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    report_id = config.get("report_group_id", "")
+    test_id = config.get("test_group_id", "")
+    valid = lambda value: isinstance(value, str) and bool(re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", value))
+    if (report_id and not valid(report_id)) or (test_id and not valid(test_id)) or (report_id and report_id == test_id):
+        raise RuntimeError("Invalid local WhatsApp destination configuration.")
+    enabled = False
+    if report_id and environment.get("INFINITE_LOCAL_REPORTING_ENABLED") == "true" and environment.get("INFINITE_TRUSTED_WORKSTATION_MODE") == "true":
+        enabled = ctypes.windll.user32.MessageBoxW(
+            None,
+            "Enable manual PNG delivery to the configured PARTNERS group for this session?\n\n"
+            "Choose Yes only if the company has approved all recipients for internal report sharing. "
+            "Choose No for connection-only mode. No report is sent automatically.",
+            "Infinite BI - WhatsApp delivery", 0x24 | 0x100,
+        ) == 6
+    environment.update({
+        "WHATSAPP_ALLOWED_TEST_GROUPS": test_id,
+        "WHATSAPP_ALLOWED_REPORT_GROUPS": report_id,
+        "WHATSAPP_INTERNAL_API_TOKEN": secrets.token_hex(32),
+        "WHATSAPP_SERVICE_URL": WHATSAPP_URL,
+        "WHATSAPP_VISIBLE_BROWSER": "true",
+        "WHATSAPP_GATEWAY_ENABLED": "true" if enabled else "false",
+        "WHATSAPP_DEV_SEND_ENABLED": "true" if enabled else "false",
+        "WHATSAPP_REPORT_SEND_ENABLED": "true" if enabled else "false",
+        "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED": "false",
+        "WHATSAPP_TEST_REPORT_ONLY": "false",
+    })
+    return environment
 
 BACKEND_URL = f"http://127.0.0.1:{BACKEND_PORT}"
 
@@ -126,12 +171,18 @@ def load_environment():
 
     environment.update(settings)
 
+    # Both services must receive the same explicit runtime destinations/token.
+    for key in ("WHATSAPP_ALLOWED_TEST_GROUPS", "WHATSAPP_ALLOWED_REPORT_GROUPS", "WHATSAPP_INTERNAL_API_TOKEN"):
+        if key in os.environ:
+            environment[key] = os.environ[key]
+
     # WhatsApp live testing requires explicit runtime opt-in.
     # Saved configuration cannot enable these flags by default.
     for key in (
         "WHATSAPP_GATEWAY_ENABLED",
         "WHATSAPP_DEV_SEND_ENABLED",
         "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED",
+        "WHATSAPP_REPORT_SEND_ENABLED",
     ):
         environment[key] = (
             "true"
@@ -291,6 +342,12 @@ def healthy(url, backend=False):
 
             content = response.read()
 
+        if url == WHATSAPP_URL + "/health":
+            data = json.loads(content)
+            # HTTP readiness is distinct from WhatsApp authentication.
+            # QR login or initialization must not block report generation.
+            return data.get("success") is True and data.get("service") == "Infinite BI WhatsApp Service"
+
         if backend:
 
             data = json.loads(content)
@@ -437,7 +494,7 @@ def recover_stale_state(records):
         return records
 
     # Never remove records while server ports are occupied.
-    if listeners(BACKEND_PORT) or listeners(FRONTEND_PORT):
+    if listeners(BACKEND_PORT) or listeners(FRONTEND_PORT) or listeners(WHATSAPP_PORT):
         return records
 
     for record in records.values():
@@ -472,7 +529,7 @@ def start():
 
     if records:
 
-        if set(records) != {"backend", "frontend"}:
+        if set(records) != {"backend", "frontend", "whatsapp"}:
 
             raise RuntimeError(
                 "Incomplete launcher state. Review or stop it first."
@@ -493,7 +550,7 @@ def start():
 
         if not healthy(
             BACKEND_URL + "/api/health", True
-        ) or not healthy(FRONTEND_URL):
+        ) or not healthy(FRONTEND_URL) or not healthy(WHATSAPP_URL + "/health"):
 
             raise RuntimeError(
                 "Existing application is not healthy."
@@ -508,6 +565,7 @@ def start():
     for path in (
         NODE,
         NEXT,
+        WHATSAPP_BOOTSTRAP,
         ENV_FILE,
         FRONTEND / ".next/BUILD_ID",
     ):
@@ -518,7 +576,7 @@ def start():
                 f"Required file missing: {path.name}"
             )
 
-    for port in (BACKEND_PORT, FRONTEND_PORT):
+    for port in (BACKEND_PORT, FRONTEND_PORT, WHATSAPP_PORT):
 
         if listeners(port):
 
@@ -527,7 +585,10 @@ def start():
                 "The launcher will not stop it."
             )
 
-    environment = load_environment()
+    environment = configure_whatsapp_environment(load_environment())
+    stop_marker = RUNTIME / ("whatsapp-stop-" + secrets.token_hex(16))
+    environment["INFINITE_WHATSAPP_STOP_FILE"] = str(stop_marker)
+
 
     # Use the console Python executable as the server
     # child process, while keeping its window hidden.
@@ -535,6 +596,14 @@ def start():
     python = Path(sys.executable).with_name("python.exe")
 
     try:
+
+        records["whatsapp"] = launch(
+            "whatsapp", [str(NODE), str(WHATSAPP_BOOTSTRAP)],
+            WHATSAPP_DIR, WHATSAPP_PORT, environment,
+        )
+        records["whatsapp"]["stop_marker"] = stop_marker.name
+        save_state(records)
+        wait_ready("WhatsApp HTTP service", WHATSAPP_URL + "/health", records["whatsapp"])
 
         records["backend"] = launch(
             "backend",
@@ -593,6 +662,27 @@ def start():
 
 
 
+def stop_whatsapp(record):
+    """Signal the owned Node process to close Chrome without logging out."""
+    parent = owned_process(record)
+    if parent is None:
+        if psutil.pid_exists(record["pid"]) or listeners(WHATSAPP_PORT):
+            raise RuntimeError("WhatsApp process ownership cannot be verified.")
+        return
+    name = record.get("stop_marker", "")
+    if not isinstance(name, str) or not re.fullmatch(r"whatsapp-stop-[a-f0-9]{32}", name):
+        raise RuntimeError("WhatsApp shutdown marker is unavailable.")
+    marker = RUNTIME / name
+    marker.touch(exist_ok=True)
+    try:
+        parent.wait(timeout=60)
+    except psutil.TimeoutExpired:
+        raise RuntimeError("WhatsApp is still stopping. Review whatsapp.log; no forced shutdown performed.") from None
+    if listeners(WHATSAPP_PORT):
+        raise RuntimeError("WhatsApp port is still occupied.")
+    marker.unlink(missing_ok=True)
+
+
 def stop():
 
     # Import the same exclusive lock used by report execution.
@@ -612,13 +702,16 @@ def stop():
 
             if records:
 
-                # Stop frontend before backend.
-                for name in ("frontend", "backend"):
+                # Let WhatsApp finish any active delivery before stopping API servers.
+                for name in ("whatsapp", "frontend", "backend"):
 
                     if name not in records:
                         continue
 
-                    stop_owned(records[name])
+                    if name == "whatsapp":
+                        stop_whatsapp(records[name])
+                    else:
+                        stop_owned(records[name])
 
                     del records[name]
 

@@ -91,7 +91,7 @@ def whatsapp_groups():
 
     result = service_get("/api/whatsapp/groups")
 
-    allowed = set(config.allowed_group_ids)
+    allowed = set(config.allowed_group_ids) | approved_report_groups()
 
     groups = [
         {
@@ -173,7 +173,7 @@ def test_delivery(payload: TestDeliveryRequest):
 
     allowed_groups = whatsapp_groups()["groups"]
 
-    if payload.group_id not in {
+    if payload.group_id not in config.allowed_group_ids or payload.group_id not in {
         group["id"] for group in allowed_groups
     }:
         raise HTTPException(
@@ -353,7 +353,7 @@ def whatsapp_history():
 
     try:
         history = get_delivery_history(
-            config=config,
+            config=replace(config, allowed_group_ids=tuple(sorted(set(config.allowed_group_ids) | approved_report_groups()))),
             limit=50,
         )
 
@@ -369,3 +369,115 @@ def whatsapp_history():
         "history": history,
         "distribution_enabled": False,
     }
+
+
+# User-initiated delivery of an integrity-checked archived PNG.
+# This is not scheduled or unattended distribution.
+from datetime import date
+from tempfile import TemporaryDirectory
+from pydantic import ConfigDict
+from backend.app.services.reports import get_report_context, get_report_file
+from src.whatsapp_gateway import validate_report_freshness, get_dispatch_record
+
+
+def approved_report_groups():
+    # Personal test destinations can never be report destinations.
+    test_ids = set(WhatsAppGatewayConfig.from_env().allowed_group_ids)
+    return {
+        value.strip()
+        for value in os.getenv("WHATSAPP_ALLOWED_REPORT_GROUPS", "").split(",")
+        if value.strip().endswith("@g.us") and value.strip() not in test_ids
+    }
+
+
+class ReportDeliveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    report_date: date
+    batch_id: str = Field(min_length=1, max_length=160)
+    group_id: str = Field(min_length=5, max_length=100)
+    caption: str = Field(min_length=1, max_length=500)
+    approved: StrictBool
+    source_confirmed: StrictBool
+
+
+@router.post("/report-delivery")
+def report_delivery(payload: ReportDeliveryRequest):
+    if any(os.getenv(key) != "true" for key in (
+        "INFINITE_TRUSTED_WORKSTATION_MODE",
+        "INFINITE_LOCAL_REPORTING_ENABLED",
+        "WHATSAPP_REPORT_SEND_ENABLED",
+        "WHATSAPP_GATEWAY_ENABLED",
+        "WHATSAPP_DEV_SEND_ENABLED",
+    )):
+        raise HTTPException(403, "Report delivery is disabled.")
+    if payload.approved is not True or payload.source_confirmed is not True:
+        raise HTTPException(403, "Source and recipient approval are required.")
+    if not payload.caption.strip():
+        raise HTTPException(400, "Caption is required.")
+
+    allowed = approved_report_groups()
+    if payload.group_id not in allowed:
+        raise HTTPException(403, "Destination is not approved for business reports.")
+    groups = whatsapp_groups()["groups"]
+    group = next((g for g in groups if g["id"] == payload.group_id), None)
+    if group is None or group["name"].strip().casefold() == "test":
+        raise HTTPException(403, "Destination is unavailable or test-only.")
+
+    config = replace(WhatsAppGatewayConfig.from_env(),
+                     allowed_group_ids=tuple(sorted(allowed)),
+                     max_retries=0, timeout_seconds=25.0)
+    try:
+        health = check_service_health(config)["service"]
+        if health.get("status") != "ready" or health.get("sendingEnabled") is not True:
+            raise HTTPException(503, "WhatsApp sending is not ready.")
+        _, manifest, report = get_report_context(payload.report_date)
+        if manifest.get("status") != "COMPLETED" or report["batch_id"] != payload.batch_id:
+            raise HTTPException(409, "Report batch changed. Generate or open the latest report.")
+        # Use the archived completion timestamp, never the time of this send.
+        completed = manifest["completed_at_utc"]
+        validate_report_freshness(completed, config.max_report_age_hours)
+        image = get_report_file(payload.report_date, "image", payload.batch_id)
+        content = image["content"]
+        digest = hashlib.sha256(content).hexdigest()
+        if (image["batch_id"] != payload.batch_id or digest != image["sha256"]
+            or len(content) <= 8 or len(content) > 10 * 1024 * 1024
+            or not content.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise HTTPException(409, "Report PNG integrity verification failed.")
+        # Do not alter the development watermark or claim source completeness.
+        # Approval is the operator's explicit approval for internal evaluation.
+        key = f"report-v1-{payload.report_date.isoformat()}-run-{report['run_id']}"
+        root = Path(__file__).resolve().parents[3] / "data" / "whatsapp-report-delivery"
+        root.mkdir(parents=True, exist_ok=True)
+        if root.resolve() != root:
+            raise HTTPException(409, "Invalid report delivery directory.")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(409, "Archived report is unavailable, stale, or invalid.") from None
+
+    status = "REVIEW_REQUIRED"
+    try:
+        with TemporaryDirectory(prefix="report-", dir=root) as temporary:
+            staged = Path(temporary) / (digest + ".png")
+            staged.write_bytes(content)
+            result = dispatch_whatsapp_report(
+                delivery_key=key, group_id=payload.group_id,
+                message=payload.caption.strip(), generated_at_utc=completed,
+                config=config, image_path=str(staged), dry_run=False,
+                approved=True, approved_by="Local operator: source and internal sharing confirmed",
+            )
+            if (result.get("status") == "SENT" and result.get("sent_now") is True
+                and result.get("actual_sent") is True and result.get("message_id")):
+                status = "SENT"
+            elif result.get("status") == "DUPLICATE_SKIPPED":
+                previous = get_dispatch_record(f"{key}:{payload.group_id}", config.db_path)
+                if (previous and previous.get("actual_sent") == 1
+                    and previous.get("status") == "SENT" and previous.get("message_id")):
+                    status = "ALREADY_SENT"
+    except Exception:
+        # A timeout is not evidence that the message was not sent. Never retry.
+        status = "REVIEW_REQUIRED"
+
+    return {"success": True, "group_id": payload.group_id,
+            "batch_id": payload.batch_id, "delivery_status": status,
+            "actual_sent": status in ("SENT", "ALREADY_SENT")}

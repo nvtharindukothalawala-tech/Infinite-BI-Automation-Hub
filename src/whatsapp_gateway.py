@@ -888,8 +888,9 @@ def get_delivery_history(
                     key.encode("utf-8")
                 ).hexdigest(),
                 "destination_label": (
-                    "TEST"
-                    if len(allowed) == 1
+                    "Report group (…" + group_id.split("@", 1)[0][-4:] + ")"
+                    if key.startswith("report-v1-")
+                    else "TEST" if len(allowed) == 1
                     else "Authorized test group"
                 ),
                 "status": status,
