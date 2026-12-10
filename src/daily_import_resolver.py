@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from src.daily_transaction_consistency import (
+    validate_historical_transactions,
+)
+
 from src.daily_returns_protection import (
     validate_historical_returns,
 )
@@ -33,6 +37,7 @@ def resolve_daily_import(
 
     result["historical_snapshot"] = None
     result["historical_returns_check"] = None
+    result["historical_transaction_check"] = None
 
     if result["import_mode"] == ONE_DAY:
 
@@ -132,6 +137,16 @@ def resolve_daily_import(
 
         result["historical_returns_check"] = (
             validate_historical_returns(
+                returns,
+                result["comparison_date"],
+                confirmed,
+            )
+        )
+
+        result["historical_transaction_check"] = (
+            validate_historical_transactions(
+                connection,
+                sales,
                 returns,
                 result["comparison_date"],
                 confirmed,
