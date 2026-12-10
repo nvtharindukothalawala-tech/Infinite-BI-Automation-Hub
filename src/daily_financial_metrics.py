@@ -1,4 +1,4 @@
-"""VAT-inclusive daily reporting metrics (review only until policy approval).
+"""VAT-exclusive daily reporting metrics (review only until policy approval).
 Existing report generation and historical snapshots are not changed.
 """
 from collections import defaultdict
@@ -25,12 +25,12 @@ def summarize(records):
     """Add entity-scoped distinct bill counts; surface cross-entity collisions."""
     sales_ids = set()
     return_ids = set()
-    sales_count = return_count = return_codes = legacy = vat = inclusive = 0
+    sales_count = return_count = return_codes = legacy = 0
     collision = False
     for r in records:
         legacy += r['sales'] - r['returns']
-        vat += r['vat']
-        inclusive += r['inclusive'] - r['returns']
+
+
         sales_count += len(r['sales_ids'])
         return_count += len(r['return_ids'])
         return_codes += len(r['return_codes'])
@@ -38,9 +38,9 @@ def summarize(records):
         sales_ids.update(r['sales_ids'])
         return_ids.update(r['return_ids'])
     net = sales_count - return_count
-    atv = (int((Decimal(inclusive) / net).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
-           if net > 0 else (0 if net == 0 and inclusive == 0 else None))
-    return dict(legacy_revenue_cents=legacy, vat_cents=vat, revenue_cents=inclusive,
+    atv = (int((Decimal(legacy) / net).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+           if net > 0 else (0 if net == 0 and legacy == 0 else None))
+    return dict(legacy_revenue_cents=legacy, revenue_cents=legacy,
                 sales_bill_count=sales_count, return_bill_count=return_count,
                 return_code_count=return_codes, bill_count=net, atv_cents=atv,
                 cross_entity_bill_collision=collision,
@@ -48,37 +48,32 @@ def summarize(records):
 
 
 def empty_record():
-    return dict(sales=0, returns=0, vat=0, inclusive=0,
+    return dict(sales=0, returns=0,
                 sales_ids=set(), return_ids=set(), return_codes=set())
 
 
 def calculate_day(connection, run_id, day, config):
-    """Read one date of one validated snapshot; missing VAT is never zero."""
+    """Read VAT-exclusive financial metrics from one validated snapshot."""
     day = date.fromisoformat(day).isoformat()
     records = {name: empty_record() for name in config['reporting_entities']}
-    columns = {r[1] for r in connection.execute('PRAGMA table_info(fact_sales)')}
-    if not {'vat_amount_cents', 'sales_including_vat_cents'} <= columns:
-        raise FinancialMetricsError('VAT fields not available in this database.')
     def record(name, sector, segment):
         spec = config['reporting_entities'].get(name)
         if not spec or spec['sector'] != sector or spec['segment'] != segment:
             raise FinancialMetricsError('Snapshot classification differs from mapping.')
         return records[name]
     sales_rows = 0
-    for name, sector, segment, bill, amount, vat, inclusive in connection.execute('''
+    for name, sector, segment, bill, amount in connection.execute('''
         SELECT e.entity_name, e.sector, e.segment, s.bill_no,
-               s.sales_amount_cents, s.vat_amount_cents, s.sales_including_vat_cents
+               s.sales_amount_cents
         FROM fact_sales s JOIN dim_reporting_entity e ON e.entity_id=s.entity_id
         WHERE s.run_id=? AND s.date_id=?''', (run_id, day)):
         sales_rows += 1
-        if vat is None or inclusive is None:
-            raise FinancialMetricsError('VAT unavailable for this snapshot/date; verified source replay required.')
-        if any(type(v) is not int for v in (amount, vat, inclusive)) or amount + vat != inclusive or inclusive < 0:
-            raise FinancialMetricsError('Invalid VAT-inclusive financial values.')
+        if type(amount) is not int or amount < 0:
+            raise FinancialMetricsError('Invalid VAT-exclusive sales amount.')
         if not bill.strip():
             raise FinancialMetricsError('Blank sales bill identifier.')
         r = record(name, sector, segment)
-        r['sales'] += amount; r['vat'] += vat; r['inclusive'] += inclusive
+        r['sales'] += amount
         r['sales_ids'].add(bill)
     if sales_rows == 0:
         raise FinancialMetricsError(f'Missing sales coverage for {day}; no zero-day assumption.')
@@ -102,11 +97,11 @@ def calculate_day(connection, run_id, day, config):
         or other != {n for n,s in config['reporting_entities'].items() if s['sector']=='Non-Fashion'}
         or fashion & other or fashion | other != set(records)):
         raise FinancialMetricsError('Invalid sector coverage.')
-    for key in ('legacy_revenue_cents','vat_cents','revenue_cents','sales_bill_count','return_bill_count','bill_count'):
+    for key in ('legacy_revenue_cents','revenue_cents','sales_bill_count','return_bill_count','bill_count'):
         if not (sum(r[key] for r in entities.values()) == total[key] == groups['GRAND TOTAL'][key]
                 == groups['FASHION'][key] + groups['NON FASHION'][key]):
             raise FinancialMetricsError(f'Financial reconciliation failed: {key}')
-    expected = connection.execute('''SELECT COALESCE(SUM(sales_including_vat_cents),0)
+    expected = connection.execute('''SELECT COALESCE(SUM(sales_amount_cents),0)
         FROM fact_sales WHERE run_id=? AND date_id=?''',(run_id,day)).fetchone()[0]
     expected -= connection.execute('''SELECT COALESCE(SUM(return_amount_cents),0)
         FROM fact_returns WHERE run_id=? AND date_id=?''',(run_id,day)).fetchone()[0]

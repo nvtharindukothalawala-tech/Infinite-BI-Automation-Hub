@@ -33,7 +33,7 @@ from src.mapping import CONFIG_PATH
 from src.excel_report import generate_reports
 from src.image_report import generate_image
 from src.financial_review_integration import (
-    review_enabled, require_vat_source, generate_batch_review,
+    review_enabled, require_sales_source, generate_batch_review,
 )
 
 
@@ -216,7 +216,7 @@ def process_batch(
 
     if financial_review:
         manifest["financial_review_only"] = True
-        manifest["financial_basis"] = "VAT_INCLUSIVE_PROVISIONAL_BILL_POLICY"
+        manifest["financial_basis"] = "VAT_EXCLUSIVE_PROVISIONAL_BILL_POLICY"
     save_manifest(manifest_path, manifest)
 
     try:
@@ -255,7 +255,7 @@ def process_batch(
             print("Batch confirmation archive: PASSED")
 
         if financial_review:
-            require_vat_source(archived_sales)
+            require_sales_source(archived_sales)
 
         result = load_database(
             sales_path=archived_sales,
@@ -306,7 +306,7 @@ def process_batch(
                     (archived_sales, archived_returns, archived_mapping),
                     report_archive,
                 )
-            print("FINANCIAL REVIEW ONLY: VAT-inclusive revenue, provisional bills and ATV.")
+            print("FINANCIAL REVIEW ONLY: VAT-exclusive revenue, provisional bills and ATV.")
         else:
             # Preserve the existing legacy generation path.
             generate_reports(run_id, validation["report_date"])

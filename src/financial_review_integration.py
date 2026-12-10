@@ -1,4 +1,4 @@
-"""Opt-in integration of provisional VAT-inclusive reports into the existing batch archive."""
+"""Opt-in integration of provisional VAT-exclusive reports into the existing batch archive."""
 from contextlib import closing
 from datetime import date
 from pathlib import Path
@@ -7,7 +7,7 @@ import os
 import tempfile
 
 from src.database import file_hash, load_database, connect_database
-from src.ingestion import EXCLUDED_SALES_COLUMNS, load_sales_with_vat
+from src.ingestion import load_sales
 from src.cleaning import clean_sales
 from src.daily_financial_metrics import build_financial_comparison, legacy_rows
 from src.financial_report_review import CONFIG, TEMPLATE, build_rows, write_excel, write_png
@@ -19,15 +19,15 @@ def review_enabled():
     return os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true"
 
 
-def require_vat_source(path):
-    sales = clean_sales(load_sales_with_vat(path))
-    if sales.empty or not set(EXCLUDED_SALES_COLUMNS).issubset(sales.columns):
-        raise ValueError("Financial review requires both VAT columns and sales records.")
+def require_sales_source(path):
+    sales = clean_sales(load_sales(path))
+    if sales.empty:
+        raise ValueError("Financial review requires sales records.")
     return sales
 
 
 def verify_replay(original, run_id, day, paths):
-    """Read-only comparison to one live run. Replay handles pre-upgrade NULL VAT."""
+    """Read-only VAT-exclusive comparison to one live run."""
     paths = tuple(Path(p) for p in paths)
     row = original.execute(
         "SELECT sales_sha256, returns_sha256, mapping_sha256, sales_row_count, returns_row_count "
@@ -38,7 +38,7 @@ def verify_replay(original, run_id, day, paths):
     hashes = tuple(row[:3])
     if tuple(map(file_hash, paths)) != hashes:
         raise ValueError("Archived files do not match snapshot fingerprints.")
-    require_vat_source(paths[0])
+    require_sales_source(paths[0])
     with tempfile.TemporaryDirectory(prefix="ibv_batch_review_") as tmp:
         target = Path(tmp) / "review.db"
         loaded = load_database(database_path=target, sales_path=paths[0], returns_path=paths[1], mapping_path=paths[2])
@@ -50,12 +50,6 @@ def verify_replay(original, run_id, day, paths):
             for table in ("fact_sales", "fact_returns"):
                 if legacy_rows(original, run_id, table) != legacy_rows(replay, new_run, table):
                     raise ValueError("Legacy transaction replay differs from original snapshot.")
-            query = ("SELECT vat_amount_cents, sales_including_vat_cents FROM fact_sales "
-                     "WHERE run_id=? ORDER BY source_line_no")
-            stored = [tuple(v) for v in original.execute(query, (run_id,))]
-            expected = [tuple(v) for v in replay.execute(query, (new_run,))]
-            if stored != expected and not all(v == (None, None) for v in stored):
-                raise ValueError("Stored VAT differs from verified replay.")
             report = build_financial_comparison(replay, new_run, day, paths[2])
             if tuple(map(file_hash, paths)) != hashes:
                 raise ValueError("Archived source changed during review generation.")

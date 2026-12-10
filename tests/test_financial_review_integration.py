@@ -44,20 +44,19 @@ def test_opt_in(monkeypatch):
     assert review.review_enabled()
 
 
-def test_validate_retains_vat(sources, monkeypatch):
+def test_validate_excludes_vat(sources, monkeypatch):
     monkeypatch.setenv("INFINITE_FINANCIAL_REVIEW_ENABLED", "true")
     r = validate_import(*sources[:2], DAY, mapping_path=sources[2])
     assert r["status"] == "VALIDATED" and r["financial_reconciliation"]
-    assert r["excluded_sales_columns"] == [] and review.REVIEW_NOTICE in r["warnings"]
+    assert set(r["excluded_sales_columns"]) == {"VAT Amount", "Total (incl. VAT)"} and review.REVIEW_NOTICE in r["warnings"]
 
 
-def test_missing_vat_blocks_review(sources, monkeypatch):
+def test_missing_vat_allows_review(sources, monkeypatch):
     monkeypatch.setenv("INFINITE_FINANCIAL_REVIEW_ENABLED", "true")
     path = sources[0]; wb = load_workbook(path); ws = wb["Report"]; ws.delete_cols(len(SALES_COLUMNS)+1, 2); wb.save(path); wb.close()
     r = validate_import(*sources[:2], DAY, mapping_path=sources[2])
-    assert r["status"] == "REVIEW_REQUIRED" and not r["financial_reconciliation"]
-    with pytest.raises(ValueError, match="requires both VAT columns"):
-        review.require_vat_source(path)
+    assert r["status"] == "VALIDATED" and r["financial_reconciliation"]
+    assert not review.require_sales_source(path).empty
     monkeypatch.delenv("INFINITE_FINANCIAL_REVIEW_ENABLED")
     assert validate_import(*sources[:2], DAY, mapping_path=sources[2])["status"] == "VALIDATED"
 
@@ -77,7 +76,7 @@ def test_exact_snapshot_and_archived_outputs(tmp_path, sources, legacy):
     stem = f"daily_update_{DAY}_run_{run}"
     assert [p.name for p in paths] == [stem+".xlsx",stem+"_values.xlsx",stem+".png"]
     wb = load_workbook(paths[1]); ws=wb["Sheet1"]
-    assert [ws[f"{col}25"].value for col in "CDEFG"] == [236,1,236,118,118]
+    assert [ws[f"{col}25"].value for col in "CDEFG"] == [200,1,200,100,100]
     assert ws["B26"].value == "REVIEW ONLY - NOT FOR DISTRIBUTION"; wb.close()
     with Image.open(paths[2]) as im: im.verify()
     with closing(connect_database(db)) as c:
@@ -140,7 +139,7 @@ def test_review_batch_archive_and_downloads(tmp_path, sources, monkeypatch):
         assert f["content"] and f["batch_id"] == manifest["batch_id"]
     values = batch_dir / "reports" / f"daily_update_{DAY}_run_{manifest['run_id']}_values.xlsx"
     wb = load_workbook(values)
-    assert [wb['Sheet1'][f'{col}25'].value for col in 'CDEFG'] == [236,1,236,118,118]
+    assert [wb['Sheet1'][f'{col}25'].value for col in 'CDEFG'] == [200,1,200,100,100]
     wb.close()
 
 

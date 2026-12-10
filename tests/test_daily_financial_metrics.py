@@ -40,26 +40,26 @@ def report(snapshot):
     return build_financial_comparison(db,1,'2026-12-09',path)
 
 
-def test_vat_and_snapshot_isolation(snapshot):
+def test_vat_excluded_and_snapshot_isolation(snapshot):
     r=report(snapshot)
-    assert r['total']['today_cents']==46200
-    assert r['total']['yesterday_cents']==23600
-    assert r['total']['delta_cents']==22600
+    assert r['total']['today_cents']==43500
+    assert r['total']['yesterday_cents']==20000
+    assert r['total']['delta_cents']==23500
     assert r['today']['total']['legacy_revenue_cents']==43500
-    assert r['today']['total']['vat_cents']==2700
+    assert r['today']['total']['revenue_cents']==43500
 
 
 def test_same_bill_multiple_lines(snapshot):
     r=report(snapshot)
     assert r['entities']['A']['today_bill_count']==1
-    assert r['entities']['A']['today_atv_cents']==17700
+    assert r['entities']['A']['today_atv_cents']==15000
 
 
 def test_cross_entity_and_weighted_atv(snapshot):
     r=report(snapshot)
     assert r['total']['cross_entity_bill_collision'] is True
     assert r['total']['today_bill_count']==1
-    assert r['total']['today_atv_cents']==46200
+    assert r['total']['today_atv_cents']==43500
     assert r['today']['total']['sales_bill_count']==2
 
 
@@ -77,18 +77,16 @@ def test_zero_bill_nonzero_revenue(snapshot):
     assert r['groups']['NON FASHION']['today_atv_cents'] is None
 
 
-def test_missing_vat_fails(snapshot):
+def test_missing_vat_does_not_affect_revenue(snapshot):
     db,_=snapshot
     db.execute('UPDATE fact_sales SET vat_amount_cents=NULL,sales_including_vat_cents=NULL WHERE run_id=1 AND source_line_no=1')
-    with pytest.raises(FinancialMetricsError,match='VAT unavailable'):
-        report(snapshot)
+    assert report(snapshot)['total']['today_cents']==43500
 
 
-def test_mismatched_vat_fails(snapshot):
+def test_mismatched_vat_does_not_affect_revenue(snapshot):
     db,_=snapshot
     db.execute('UPDATE fact_sales SET sales_including_vat_cents=123 WHERE run_id=1 AND source_line_no=1')
-    with pytest.raises(FinancialMetricsError,match='Invalid VAT'):
-        report(snapshot)
+    assert report(snapshot)['total']['today_cents']==43500
 
 
 def test_missing_date_fails(snapshot):
@@ -137,7 +135,7 @@ def test_archive_replay_preserves_live_database(tmp_path, monkeypatch):
     before=file_hash(dbpath)
     monkeypatch.chdir(tmp_path); monkeypatch.setattr(mod,'DATABASE_PATH',dbpath)
     result=mod.preview_archive(run_id,day)
-    assert result['total']['today_cents']==11800
+    assert result['total']['today_cents']==10000
     assert result['total']['today_bill_count']==1
-    assert result['total']['today_atv_cents']==11800
+    assert result['total']['today_atv_cents']==10000
     assert file_hash(dbpath)==before

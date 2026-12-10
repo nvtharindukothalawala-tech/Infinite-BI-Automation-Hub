@@ -111,12 +111,12 @@ def write_excel(path, report, rows, template, formulas):
         for c,w in zip('ABCDEFG',(4,43,20,13,18,22,20)):
             ws.column_dimensions[c].width=w
         ws.print_area='A1:G30'; ws.freeze_panes='C2'
-        for n,line in enumerate((REVIEW_LABEL,'Revenue: Total (incl. VAT) minus return Sale Amount.', 'Bill policy provisional: distinct sales bills minus return bills per entity.', 'Export completeness not verified; see Review_Metadata for warnings.',f"Snapshot {report['run_id']} | Yesterday: {report['yesterday']['date']}"),26):
+        for n,line in enumerate((REVIEW_LABEL,'Revenue: Sales Amount minus return Sale Amount (excl. VAT).', 'Bill policy provisional: distinct sales bills minus return bills per entity.', 'Export completeness not verified; see Review_Metadata for warnings.',f"Snapshot {report['run_id']} | Yesterday: {report['yesterday']['date']}"),26):
             ws.merge_cells(start_row=n,start_column=2,end_row=n,end_column=7)
             ws.cell(n,2,line); ws.cell(n,2).font=Font(bold=n==26,color='B91C1C' if n==26 else '475569',size=11)
             ws.row_dimensions[n].height=18
         meta=wb.create_sheet('Review_Metadata'); meta.append(['Field','Value'])
-        for key,value in [('Status',REVIEW_LABEL),('Snapshot ID',report['run_id']),('Today',report['today']['date']),('Yesterday',report['yesterday']['date']),('Revenue basis','VAT-inclusive sales less return Sale Amount'),('Bill policy',report['bill_policy']),('Source completeness','NOT VERIFIED'),('Business approval','PENDING'),('Review generated (Sri Lanka)',datetime.now(timezone(timedelta(hours=5,minutes=30))).isoformat(timespec='seconds'))]:
+        for key,value in [('Status',REVIEW_LABEL),('Snapshot ID',report['run_id']),('Today',report['today']['date']),('Yesterday',report['yesterday']['date']),('Revenue basis','VAT-exclusive sales less return Sale Amount'),('Bill policy',report['bill_policy']),('Source completeness','NOT VERIFIED'),('Business approval','PENDING'),('Review generated (Sri Lanka)',datetime.now(timezone(timedelta(hours=5,minutes=30))).isoformat(timespec='seconds'))]:
             meta.append([key,value])
         for line in warnings(report): meta.append(['Warning',line])
         meta.column_dimensions['A'].width=32; meta.column_dimensions['B'].width=95
@@ -150,7 +150,7 @@ def font(size,bold=False):
 
 def write_png(path,report,rows):
     xs=(20,610,910,1080,1310,1630,1950); top=132; rh=52
-    notes=[REVIEW_LABEL,f"Snapshot {report['run_id']} | {report['today']['date']} vs {report['yesterday']['date']} | LKR",'VAT-inclusive sales less returns. Available today vs full recorded yesterday.','Bill counts provisional; export completeness and business approval pending.']+warnings(report)
+    notes=[REVIEW_LABEL,f"Snapshot {report['run_id']} | {report['today']['date']} vs {report['yesterday']['date']} | LKR",'VAT-exclusive sales less returns. Available today vs full recorded yesterday.','Bill counts provisional; export completeness and business approval pending.']+warnings(report)
     footer=top+25*rh+15; height=footer+len(notes)*33+20
     with Image.new('RGB',(1970,height),'white') as im:
         draw=ImageDraw.Draw(im)
