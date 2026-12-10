@@ -1,4 +1,4 @@
-﻿"""Controlled report execution for confirmed import sessions."""
+"""Controlled report execution for confirmed import sessions."""
 
 import os
 
@@ -184,11 +184,21 @@ def execute_import(
 
             try:
 
+                batch_options = {}
+
+                daily_history = validation["validation"].get(
+                    "daily_history"
+                )
+
+                if daily_history is not None:
+                    batch_options["expected_daily_history"] = daily_history
+
                 manifest = process_batch(
                     report_date=report_date,
                     incoming_dir=directory,
                     keep_incoming=True,
                     require_confirmation=True,
+                    **batch_options,
                 )
 
                 if manifest["status"] != "COMPLETED":

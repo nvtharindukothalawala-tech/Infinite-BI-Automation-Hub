@@ -1,4 +1,4 @@
-﻿"""Persistent validation and confirmation for import sessions."""
+"""Persistent validation and confirmation for import sessions."""
 
 import json
 import os
@@ -260,6 +260,25 @@ def verify_validation(
         raise ImportConfirmationError(
             "Sources or mapping changed. Revalidate."
         )
+
+    if result.get("daily_history") is not None:
+
+        current = validate_import(
+            directory / "sales.xlsx",
+            directory / "returns.xlsx",
+            result["report_date"],
+            mapping_path=mapping_path,
+        )
+
+        if (
+            current["status"] != "VALIDATED"
+            or current["financial_reconciliation"] is not True
+            or current["fingerprints"] != result["fingerprints"]
+            or current.get("daily_history") != result["daily_history"]
+        ):
+            raise ImportConfirmationError(
+                "Historical import validation changed. Revalidate."
+            )
 
     return record
 

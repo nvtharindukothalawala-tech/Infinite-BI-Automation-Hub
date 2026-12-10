@@ -4,6 +4,11 @@ from collections import Counter
 from datetime import date
 from pathlib import Path
 import hashlib
+import os
+
+from src.daily_history_validation import validate_daily_history
+from src.daily_import_mode import ImportModeError
+from src.daily_snapshot_registry import DailySnapshotError
 
 from src.ingestion import (
     read_excel_dump,
@@ -175,6 +180,35 @@ def validate_import(
     ]
     if review:
         warnings.append(REVIEW_NOTICE)
+
+    daily_history = None
+
+    if (
+        review
+        and os.getenv("INFINITE_DAILY_IMPORT_ENABLED") == "true"
+    ):
+        try:
+            daily_history = validate_daily_history(
+                sales,
+                returns,
+                selected_date.isoformat(),
+                hashes["mapping"],
+            )
+
+            if daily_history["import_mode"] == "ONE_DAY":
+                historical = daily_history["historical_snapshot"]
+
+                warnings.append(
+                    "One-day import: using confirmed historical "
+                    f"snapshot {historical['run_id']}."
+                )
+
+                missing = []
+
+        except (ImportModeError, DailySnapshotError) as error:
+            warnings.append(str(error))
+            reconciled = False
+
     if missing:
         warnings.append(comparison_coverage_message(missing))
 
@@ -205,6 +239,7 @@ def validate_import(
         "summary_rows_removed": len(raw_sales) - len(sales),
         "excluded_sales_columns": excluded_columns,
         "mapping_issues": issues,
+        "daily_history": daily_history,
         "financial_reconciliation": reconciled,
         "mapping_approval": config["approval_status"],
         "fingerprints": hashes,

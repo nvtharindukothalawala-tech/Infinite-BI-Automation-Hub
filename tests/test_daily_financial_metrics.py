@@ -139,3 +139,67 @@ def test_archive_replay_preserves_live_database(tmp_path, monkeypatch):
     assert result['total']['today_bill_count']==1
     assert result['total']['today_atv_cents']==10000
     assert file_hash(dbpath)==before
+
+def test_separate_daily_snapshots(snapshot):
+    db, path = snapshot
+
+    result = build_financial_comparison(
+        db,
+        run_id=2,
+        report_date="2026-12-09",
+        mapping_path=path,
+        yesterday_run_id=1,
+    )
+
+    assert result["run_id"] == 2
+    assert result["yesterday_run_id"] == 1
+    assert result["total"]["today_cents"] == 99999
+    assert result["total"]["yesterday_cents"] == 20000
+    assert result["total"]["delta_cents"] == 79999
+    assert result["total"]["today_bill_count"] == 1
+    assert result["total"]["today_atv_cents"] == 99999
+    assert result["reconciled"] is True
+
+
+def test_default_two_day_snapshot_compatibility(snapshot):
+    db, path = snapshot
+
+    result = build_financial_comparison(
+        db, 1, "2026-12-09", path
+    )
+
+    assert result["run_id"] == 1
+    assert result["yesterday_run_id"] == 1
+    assert result["total"]["today_cents"] == 43500
+    assert result["total"]["yesterday_cents"] == 20000
+
+
+def test_separate_snapshot_missing_historical_date(snapshot):
+    db, path = snapshot
+
+    with pytest.raises(
+        FinancialMetricsError,
+        match="Missing sales coverage",
+    ):
+        build_financial_comparison(
+            db, 1, "2026-12-09", path,
+            yesterday_run_id=2,
+        )
+
+
+def test_separate_snapshot_row_count_mismatch(snapshot):
+    db, path = snapshot
+
+    db.execute(
+        "DELETE FROM fact_sales "
+        "WHERE run_id=1 AND source_line_no=4"
+    )
+
+    with pytest.raises(
+        FinancialMetricsError,
+        match="Snapshot row count mismatch",
+    ):
+        build_financial_comparison(
+            db, 2, "2026-12-09", path,
+            yesterday_run_id=1,
+        )

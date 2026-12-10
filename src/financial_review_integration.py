@@ -26,7 +26,11 @@ def require_sales_source(path):
     return sales
 
 
-def verify_replay(original, run_id, day, paths):
+def verify_replay(
+    original, run_id, day, paths, *,
+    historical_snapshot=None,
+    archive_dir=None,
+):
     """Read-only VAT-exclusive comparison to one live run."""
     paths = tuple(Path(p) for p in paths)
     row = original.execute(
@@ -50,19 +54,79 @@ def verify_replay(original, run_id, day, paths):
             for table in ("fact_sales", "fact_returns"):
                 if legacy_rows(original, run_id, table) != legacy_rows(replay, new_run, table):
                     raise ValueError("Legacy transaction replay differs from original snapshot.")
-            report = build_financial_comparison(replay, new_run, day, paths[2])
+            if historical_snapshot is None:
+                report = build_financial_comparison(
+                    replay, new_run, day, paths[2]
+                )
+                report["yesterday_run_id"] = run_id
+
+            else:
+                from datetime import timedelta
+                from src.daily_snapshot_registry import (
+                    get_confirmed_snapshot,
+                    verify_snapshot_archive,
+                )
+
+                if archive_dir is None:
+                    raise ValueError(
+                        "Historical archive directory is required."
+                    )
+
+                previous_day = (
+                    date.fromisoformat(day) - timedelta(days=1)
+                ).isoformat()
+
+                confirmed = get_confirmed_snapshot(
+                    original, previous_day, hashes[2]
+                )
+
+                verified = verify_snapshot_archive(
+                    original,
+                    previous_day,
+                    confirmed["run_id"],
+                    archive_dir,
+                )
+
+                if verified != historical_snapshot:
+                    raise ValueError(
+                        "Historical snapshot changed. Revalidate."
+                    )
+
+                if (
+                    verified["archive_integrity_verified"] is not True
+                    or verified["transaction_replay_verified"] is not True
+                ):
+                    raise ValueError(
+                        "Historical archive verification failed."
+                    )
+
+                report = build_financial_comparison(
+                    original,
+                    run_id,
+                    day,
+                    paths[2],
+                    yesterday_run_id=confirmed["run_id"],
+                )
             if tuple(map(file_hash, paths)) != hashes:
                 raise ValueError("Archived source changed during review generation.")
     report["run_id"] = run_id
     return report
 
 
-def generate_batch_review(original, run_id, day, paths, output_dir):
+def generate_batch_review(
+    original, run_id, day, paths, output_dir, *,
+    historical_snapshot=None,
+    archive_dir=None,
+):
     day = date.fromisoformat(day).isoformat()
     output_dir = Path(output_dir)
     if not output_dir.is_dir() or any(output_dir.iterdir()):
         raise ValueError("Financial review requires a new empty batch report directory.")
-    report = verify_replay(original, run_id, day, paths)
+    report = verify_replay(
+        original, run_id, day, paths,
+        historical_snapshot=historical_snapshot,
+        archive_dir=archive_dir,
+    )
     config_digest = file_hash(CONFIG)
     template_digest = file_hash(TEMPLATE)
     config = json.loads(CONFIG.read_text(encoding="utf-8-sig"))

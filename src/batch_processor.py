@@ -130,9 +130,22 @@ def process_batch(
     archive_dir=ARCHIVE_DIR,
     keep_incoming=False,
     require_confirmation=False,
+    *,
+    expected_daily_history=None,
 ):
 
     financial_review = review_enabled()
+
+    if expected_daily_history is not None:
+        if (
+            not financial_review
+            or not require_confirmation
+            or os.getenv("INFINITE_DAILY_IMPORT_ENABLED") != "true"
+        ):
+            raise BatchProcessingError(
+                "Daily import requires confirmed financial review mode."
+            )
+
     detected = scan_incoming(incoming_dir)
 
     sales_path, returns_path = select_dump_pair(
@@ -162,11 +175,21 @@ def process_batch(
 
     with closing(connect_database()) as conn:
 
+        validation_options = {}
+
+        if expected_daily_history is not None:
+            conn.execute("BEGIN")
+            validation_options = {
+                "expected_daily_history": expected_daily_history,
+                "archive_dir": archive_dir,
+            }
+
         validation = validate_dump_pair(
             sales_path,
             returns_path,
             report_date,
             conn,
+            **validation_options,
         )
 
     if confirmation is not None:
@@ -301,10 +324,26 @@ def process_batch(
             with closing(connect_database()) as original:
                 original.execute("PRAGMA query_only = ON")
                 original.execute("BEGIN")
+                review_options = {}
+
+                daily_history = validation.get("daily_history")
+
+                if daily_history is not None:
+                    historical = daily_history.get(
+                        "historical_snapshot"
+                    )
+
+                    if historical is not None:
+                        review_options = {
+                            "historical_snapshot": historical,
+                            "archive_dir": archive_dir,
+                        }
+
                 report_paths = generate_batch_review(
                     original, run_id, validation["report_date"],
                     (archived_sales, archived_returns, archived_mapping),
                     report_archive,
+                    **review_options,
                 )
             print("FINANCIAL REVIEW ONLY: VAT-exclusive revenue, provisional bills and ATV.")
         else:

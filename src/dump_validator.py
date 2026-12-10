@@ -1,6 +1,11 @@
 """Validate incoming SOP dump batches before processing."""
 
 import argparse
+import os
+
+from src.daily_import_resolver import resolve_daily_import
+from src.daily_snapshot_registry import DailySnapshotError
+from src.daily_import_mode import ImportModeError
 
 from contextlib import closing
 from datetime import date
@@ -112,6 +117,9 @@ def validate_dump_pair(
     report_date,
     connection,
     mapping_path=CONFIG_PATH,
+    *,
+    expected_daily_history=None,
+    archive_dir=None,
 ):
 
     report_date = date.fromisoformat(report_date)
@@ -156,6 +164,44 @@ def validate_dump_pair(
     )
 
     missing = missing_comparison_sales_dates(sales, report_date)
+    daily_history = None
+
+    if expected_daily_history is not None:
+
+        if (
+            os.getenv("INFINITE_DAILY_IMPORT_ENABLED") != "true"
+            or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") != "true"
+        ):
+            raise DumpValidationError(
+                "Daily import review mode is disabled."
+            )
+
+        if archive_dir is None:
+            raise DumpValidationError(
+                "Historical archive directory is required."
+            )
+
+        try:
+            daily_history = resolve_daily_import(
+                connection,
+                sales,
+                returns,
+                report_date.isoformat(),
+                mapping_hash,
+                archive_dir,
+            )
+
+        except (DailySnapshotError, ImportModeError) as error:
+            raise DumpValidationError(str(error)) from error
+
+        if daily_history != expected_daily_history:
+            raise DumpValidationError(
+                "Historical import selection changed. Revalidate."
+            )
+
+        if daily_history["import_mode"] == "ONE_DAY":
+            missing = []
+
     if missing:
         raise DumpValidationError(comparison_coverage_message(missing))
 
@@ -206,6 +252,7 @@ def validate_dump_pair(
         "sales_sha256": sales_hash,
         "returns_sha256": returns_hash,
         "mapping_sha256": mapping_hash,
+        "daily_history": daily_history,
         "existing_run_id": existing_run,
         "duplicate": existing_run is not None,
         "warnings": warnings,

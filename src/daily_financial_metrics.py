@@ -110,18 +110,39 @@ def calculate_day(connection, run_id, day, config):
     return dict(date=day, entities=entities, groups=groups, total=total)
 
 
-def build_financial_comparison(connection, run_id, report_date, mapping_path=CONFIG_PATH):
+def build_financial_comparison(
+    connection,
+    run_id,
+    report_date,
+    mapping_path=CONFIG_PATH,
+    *,
+    yesterday_run_id=None,
+):
     """Provisional metrics for integration with the future report generators."""
+    if yesterday_run_id is None:
+        yesterday_run_id = run_id
+
     digest = validate_snapshot_config(connection, run_id, mapping_path)
-    run = validate_run(connection, run_id)
-    validate_financial_signs(connection, run_id)
-    for table, count in [('fact_sales',run[1]),('fact_returns',run[2])]:
-        if connection.execute(f'SELECT COUNT(*) FROM {table} WHERE run_id=?',(run_id,)).fetchone()[0] != count:
-            raise FinancialMetricsError('Snapshot row count mismatch.')
+
+    for selected_run in dict.fromkeys((run_id, yesterday_run_id)):
+        if validate_snapshot_config(connection, selected_run, mapping_path) != digest:
+            raise FinancialMetricsError('Snapshot mapping mismatch.')
+
+        run = validate_run(connection, selected_run)
+        validate_financial_signs(connection, selected_run)
+
+        for table, count in [('fact_sales',run[1]),('fact_returns',run[2])]:
+            actual = connection.execute(
+                f'SELECT COUNT(*) FROM {table} WHERE run_id=?',
+                (selected_run,),
+            ).fetchone()[0]
+
+            if actual != count:
+                raise FinancialMetricsError('Snapshot row count mismatch.')
     config = load_mapping_config(mapping_path)
     day = date.fromisoformat(report_date)
     today = calculate_day(connection,run_id,day.isoformat(),config)
-    yesterday = calculate_day(connection,run_id,(day-timedelta(days=1)).isoformat(),config)
+    yesterday = calculate_day(connection,yesterday_run_id,(day-timedelta(days=1)).isoformat(),config)
     def compare(t,y):
         return dict(today_cents=t['revenue_cents'], yesterday_cents=y['revenue_cents'],
                     delta_cents=t['revenue_cents']-y['revenue_cents'],
@@ -131,7 +152,9 @@ def build_financial_comparison(connection, run_id, report_date, mapping_path=CON
                     cross_entity_bill_collision=t['cross_entity_bill_collision'] or y['cross_entity_bill_collision'])
     if file_hash(mapping_path) != digest:
         raise FinancialMetricsError('Mapping changed during calculation.')
-    return dict(run_id=run_id, today=today, yesterday=yesterday,
+    return dict(run_id=run_id,
+                yesterday_run_id=yesterday_run_id,
+                today=today, yesterday=yesterday,
                 entities={n: compare(t,yesterday['entities'][n]) for n,t in today['entities'].items()},
                 groups={n: compare(t,yesterday['groups'][n]) for n,t in today['groups'].items()},
                 total=compare(today['total'],yesterday['total']),

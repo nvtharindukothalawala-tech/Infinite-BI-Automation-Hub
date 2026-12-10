@@ -1,0 +1,236 @@
+from contextlib import closing
+
+from openpyxl import load_workbook
+import pytest
+
+from src.database import (
+    connect_database,
+    initialize_database,
+    load_database,
+    file_hash,
+)
+from src.daily_snapshot_registry import (
+    initialize_registry,
+    confirm_closing_snapshot,
+)
+from src.daily_history_validation import validate_daily_history
+from src.ingestion import load_sales, load_returns
+from src.cleaning import clean_sales, clean_returns
+from src.batch_ready import confirm_batch
+from src import batch_processor as batch
+from src.dump_detector import scan_incoming
+
+from tests.test_financial_review_integration import sources
+
+DAY = "2026-12-09"
+NEXT_DAY = "2026-12-10"
+
+
+def test_complete_one_day_batch(
+    tmp_path, sources, monkeypatch
+):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_DAILY_IMPORT_ENABLED", "true"
+    )
+
+    db = tmp_path / "analytics.db"
+    archive = tmp_path / "archive"
+
+    with closing(connect_database(db)) as conn:
+        initialize_database(conn)
+        initialize_registry(conn)
+
+    monkeypatch.setattr(
+        batch,
+        "connect_database",
+        lambda: connect_database(db),
+    )
+
+    monkeypatch.setattr(
+        batch,
+        "load_database",
+        lambda **kw: load_database(
+            database_path=db, **kw
+        ),
+    )
+
+    monkeypatch.setattr(
+        batch,
+        "scan_incoming",
+        lambda directory: scan_incoming(
+            directory, wait_seconds=0
+        ),
+    )
+
+    historical_dir = tmp_path / "historical"
+    historical_dir.mkdir()
+
+    for path in sources[:2]:
+        (historical_dir / path.name).write_bytes(
+            path.read_bytes()
+        )
+
+    confirm_batch(
+        directory=historical_dir,
+        report_date=DAY,
+    )
+
+    historical = batch.process_batch(
+        DAY,
+        incoming_dir=historical_dir,
+        archive_dir=archive,
+        keep_incoming=True,
+        require_confirmation=True,
+    )
+
+    assert historical["status"] == "COMPLETED"
+
+    with closing(connect_database(db)) as conn:
+
+        closing_result = confirm_closing_snapshot(
+            conn,
+            DAY,
+            historical["run_id"],
+            archive,
+            source_confirmed=True,
+        )
+
+        assert closing_result["status"] == "CONFIRMED_CLOSING"
+
+    incoming = tmp_path / "current"
+    incoming.mkdir()
+
+    sales_path = incoming / "sales.xlsx"
+    returns_path = incoming / "returns.xlsx"
+
+    sales_path.write_bytes(sources[0].read_bytes())
+    returns_path.write_bytes(sources[1].read_bytes())
+
+    wb = load_workbook(sales_path)
+    ws = wb["Report"]
+
+    headers = [
+        cell.value for cell in ws[1]
+    ]
+
+    date_column = headers.index("Date") + 1
+
+    for row in range(ws.max_row, 1, -1):
+
+        value = str(
+            ws.cell(row, date_column).value
+        )
+
+        if not value.startswith(DAY):
+            ws.delete_rows(row)
+        else:
+            ws.cell(
+                row, date_column
+            ).value = NEXT_DAY + " 10:00:00"
+
+    wb.save(sales_path)
+    wb.close()
+
+    sales = clean_sales(load_sales(sales_path))
+    returns = clean_returns(load_returns(returns_path))
+
+    resolved = validate_daily_history(
+        sales,
+        returns,
+        NEXT_DAY,
+        file_hash(sources[2]),
+        database_path=db,
+        archive_dir=archive,
+    )
+
+    assert resolved["import_mode"] == "ONE_DAY"
+
+    assert (
+        resolved["historical_snapshot"]["run_id"]
+        == historical["run_id"]
+    )
+
+    confirm_batch(
+        directory=incoming,
+        report_date=NEXT_DAY,
+    )
+
+    manifest = batch.process_batch(
+        NEXT_DAY,
+        incoming_dir=incoming,
+        archive_dir=archive,
+        keep_incoming=True,
+        require_confirmation=True,
+        expected_daily_history=resolved,
+    )
+
+    assert manifest["status"] == "COMPLETED"
+    assert manifest["financial_review_only"] is True
+
+    assert manifest["run_id"] != historical["run_id"]
+
+    values = (
+        archive
+        / NEXT_DAY
+        / manifest["batch_id"]
+        / "reports"
+        / (
+            f"daily_update_{NEXT_DAY}_"
+            f"run_{manifest['run_id']}_values.xlsx"
+        )
+    )
+
+    wb = load_workbook(values)
+
+    try:
+        ws = wb["Sheet1"]
+
+        actual = [
+            ws[f"{column}25"].value
+            for column in "CDEFG"
+        ]
+
+        assert actual == [200, 1, 200, 200, 0]
+
+    finally:
+        wb.close()
+
+    with closing(connect_database(db)) as conn:
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pipeline_runs"
+        ).fetchone()[0] == 2
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM fact_sales"
+        ).fetchone()[0] == 5
+
+    # Reprocess the identical one-day export.
+    repeated = batch.process_batch(
+        NEXT_DAY,
+        incoming_dir=incoming,
+        archive_dir=archive,
+        keep_incoming=True,
+        require_confirmation=True,
+        expected_daily_history=resolved,
+    )
+
+    assert repeated["status"] == "COMPLETED"
+    assert repeated["run_id"] == manifest["run_id"]
+    assert repeated["financial_review_only"] is True
+
+    with closing(connect_database(db)) as conn:
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pipeline_runs"
+        ).fetchone()[0] == 2
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM fact_sales"
+        ).fetchone()[0] == 5
+
