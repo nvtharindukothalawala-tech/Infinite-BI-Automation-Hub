@@ -71,6 +71,16 @@ def configure_whatsapp_environment(environment):
             "Choose No for connection-only mode. No report is sent automatically.",
             "Infinite BI - WhatsApp delivery", 0x24 | 0x100,
         ) == 6
+    # Financial distribution follows the existing
+    # explicit operator approval for this session.
+    environment["INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"] = (
+        "true"
+        if enabled and environment.get(
+            "INFINITE_FINANCIAL_REVIEW_ENABLED"
+        ) == "true"
+        else "false"
+    )
+
     environment.update({
         "WHATSAPP_ALLOWED_TEST_GROUPS": test_id,
         "WHATSAPP_ALLOWED_REPORT_GROUPS": report_id,
