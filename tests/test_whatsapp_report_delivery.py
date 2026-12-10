@@ -113,3 +113,88 @@ def test_report_duplicate_no_new_send(setup, monkeypatch):
     result = api.report_delivery(request())
     assert result["delivery_status"] == "ALREADY_SENT"
     assert result["actual_sent"] is True
+
+
+def enable_approved_financial_report(setup, monkeypatch):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "true"
+    )
+
+    setup[1].update({
+        "financial_review_only": False,
+        "financial_distribution_approved": True,
+        "confirmation_required": True,
+        "financial_basis": "VAT_EXCLUSIVE_PROVISIONAL_BILL_POLICY",
+    })
+
+
+def test_approved_financial_report_delivery(setup, monkeypatch):
+
+    enable_approved_financial_report(setup, monkeypatch)
+
+    result = api.report_delivery(request())
+
+    assert result["delivery_status"] == "SENT"
+    assert result["actual_sent"] is True
+    assert len(setup[0]) == 1
+
+
+def test_old_financial_review_report_blocked(setup, monkeypatch):
+
+    enable_approved_financial_report(setup, monkeypatch)
+
+    setup[1]["financial_review_only"] = True
+
+    with pytest.raises(HTTPException) as error:
+        api.report_delivery(request())
+
+    assert error.value.status_code == 403
+    assert not setup[0]
+
+
+def test_unapproved_financial_report_blocked(setup, monkeypatch):
+
+    enable_approved_financial_report(setup, monkeypatch)
+
+    setup[1]["financial_distribution_approved"] = False
+
+    with pytest.raises(HTTPException) as error:
+        api.report_delivery(request())
+
+    assert error.value.status_code == 403
+    assert not setup[0]
+
+
+def test_financial_distribution_disabled(setup, monkeypatch):
+
+    enable_approved_financial_report(setup, monkeypatch)
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "false"
+    )
+
+    with pytest.raises(HTTPException) as error:
+        api.report_delivery(request())
+
+    assert error.value.status_code == 403
+    assert not setup[0]
+
+
+def test_financial_report_without_confirmation_blocked(
+    setup, monkeypatch
+):
+
+    enable_approved_financial_report(setup, monkeypatch)
+
+    setup[1]["confirmation_required"] = False
+
+    with pytest.raises(HTTPException) as error:
+        api.report_delivery(request())
+
+    assert error.value.status_code == 403
+    assert not setup[0]

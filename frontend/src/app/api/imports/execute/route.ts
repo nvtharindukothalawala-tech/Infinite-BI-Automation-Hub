@@ -48,9 +48,13 @@ const executionSchema = z.object({
     sales_rows: z.number().int().nonnegative(),
     returns_rows: z.number().int().nonnegative(),
     report_count: z.literal(3),
-    report_status: z.literal("DEVELOPMENT ONLY"),
-    financial_review_only: z.literal(true).optional(),
-    distribution_enabled: z.literal(false),
+    report_status: z.enum([
+      "DEVELOPMENT ONLY",
+      "APPROVED FOR INTERNAL DISTRIBUTION",
+    ]),
+    financial_review_only: z.boolean().optional(),
+    financial_distribution_approved: z.boolean().optional(),
+    distribution_enabled: z.boolean(),
   }),
 });
 
@@ -255,6 +259,24 @@ export async function POST(request: NextRequest) {
     const result = executionSchema.parse(
       await executionResponse.json(),
     );
+
+    const approvedReport =
+      result.execution.financial_distribution_approved === true;
+
+    if (
+      approvedReport !== result.execution.distribution_enabled ||
+      (approvedReport && (
+        result.execution.financial_review_only !== false ||
+        result.execution.report_status !== "APPROVED FOR INTERNAL DISTRIBUTION"
+      )) ||
+      (!approvedReport && (
+        result.execution.financial_review_only === false ||
+        result.execution.report_status !== "DEVELOPMENT ONLY"
+      ))
+    ) {
+      return fail("Invalid financial distribution status.", 502);
+    }
+
 
     if (
       result.session_id !== input.session_id ||

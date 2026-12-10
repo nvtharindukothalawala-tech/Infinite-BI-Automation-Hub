@@ -117,6 +117,7 @@ def generate_batch_review(
     original, run_id, day, paths, output_dir, *,
     historical_snapshot=None,
     archive_dir=None,
+    approved=False,
 ):
     day = date.fromisoformat(day).isoformat()
     output_dir = Path(output_dir)
@@ -127,15 +128,25 @@ def generate_batch_review(
         historical_snapshot=historical_snapshot,
         archive_dir=archive_dir,
     )
+    if approved:
+        from src.financial_distribution import financial_distribution_enabled
+        from src.financial_report_review import warnings
+
+        if not financial_distribution_enabled():
+            raise ValueError("Financial distribution permission is disabled.")
+
+        if warnings(report):
+            raise ValueError("Unresolved financial warnings prevent distribution.")
+
     config_digest = file_hash(CONFIG)
     template_digest = file_hash(TEMPLATE)
     config = json.loads(CONFIG.read_text(encoding="utf-8-sig"))
     rows = build_rows(report, config)
     stem = f"daily_update_{day}_run_{run_id}"
     formula, values, png = (output_dir / f"{stem}.xlsx", output_dir / f"{stem}_values.xlsx", output_dir / f"{stem}.png")
-    write_excel(formula, report, rows, TEMPLATE, True)
-    write_excel(values, report, rows, TEMPLATE, False)
-    write_png(png, report, rows)
+    write_excel(formula, report, rows, TEMPLATE, True, approved=approved)
+    write_excel(values, report, rows, TEMPLATE, False, approved=approved)
+    write_png(png, report, rows, approved=approved)
     if file_hash(CONFIG) != config_digest or file_hash(TEMPLATE) != template_digest:
         raise ValueError("Report configuration or template changed during generation.")
     return [formula, values, png]

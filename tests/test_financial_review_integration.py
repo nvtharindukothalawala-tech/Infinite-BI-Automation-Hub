@@ -178,3 +178,242 @@ def test_archived_review_blocked_after_restart(monkeypatch):
         whatsapp.report_delivery(request())
     assert exc.value.status_code == 403
     assert "not approved" in exc.value.detail.lower()
+
+
+def test_approved_financial_report_generation(
+    tmp_path, sources, monkeypatch
+):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "true"
+    )
+
+    db = tmp_path / "approved.db"
+
+    run = load_database(
+        database_path=db,
+        sales_path=sources[0],
+        returns_path=sources[1],
+        mapping_path=sources[2],
+    )["run_id"]
+
+    out = tmp_path / "approved-reports"
+    out.mkdir()
+
+    with closing(connect_database(db)) as conn:
+
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+
+        paths = review.generate_batch_review(
+            conn,
+            run,
+            DAY,
+            sources,
+            out,
+            approved=True,
+        )
+
+    assert len(paths) == 3
+
+    with Image.open(paths[2]) as im:
+        assert im.width == 1970
+        im.verify()
+
+    wb = load_workbook(paths[1])
+
+    try:
+
+        ws = wb["Sheet1"]
+
+        assert [
+            ws[f"{col}25"].value
+            for col in "CDEFG"
+        ] == [200, 1, 200, 100, 100]
+
+        assert ws["B26"].value == (
+            "INTERNAL DAILY FINANCIAL REPORT"
+        )
+
+        metadata = {
+            row[0]: row[1]
+            for row in wb["Review_Metadata"].values
+            if row[0] is not None
+        }
+
+        assert metadata["Business approval"] == (
+            "DISTRIBUTION APPROVED"
+        )
+
+        assert metadata["Source completeness"] == (
+            "NOT VERIFIED"
+        )
+
+    finally:
+        wb.close()
+
+    wb = load_workbook(paths[0])
+
+    try:
+
+        ws = wb["Sheet1"]
+
+        assert ws["D25"].value == "=D22+D23"
+
+        assert ws["G25"].value == "=C25-F25"
+
+        assert ws["B26"].value == (
+            "INTERNAL DAILY FINANCIAL REPORT"
+        )
+
+    finally:
+        wb.close()
+
+    with closing(connect_database(db)) as conn:
+
+        assert conn.execute(
+            "SELECT COUNT(*) FROM pipeline_runs"
+        ).fetchone()[0] == 1
+
+
+def test_approved_generation_disabled(
+    tmp_path, sources, monkeypatch
+):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "false"
+    )
+
+    db = tmp_path / "disabled.db"
+
+    run = load_database(
+        database_path=db,
+        sales_path=sources[0],
+        returns_path=sources[1],
+        mapping_path=sources[2],
+    )["run_id"]
+
+    out = tmp_path / "disabled-reports"
+    out.mkdir()
+
+    with closing(connect_database(db)) as conn:
+
+        with pytest.raises(
+            ValueError,
+            match="Financial distribution permission is disabled",
+        ):
+
+            review.generate_batch_review(
+                conn,
+                run,
+                DAY,
+                sources,
+                out,
+                approved=True,
+            )
+
+    assert not list(out.iterdir())
+
+
+def test_approved_generation_blocks_financial_warnings(
+    tmp_path, sources, monkeypatch
+):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "true"
+    )
+
+    import src.financial_report_review as generator
+
+    monkeypatch.setattr(
+        generator,
+        "warnings",
+        lambda report: ["Unresolved financial warning"],
+    )
+
+    db = tmp_path / "warnings.db"
+
+    run = load_database(
+        database_path=db,
+        sales_path=sources[0],
+        returns_path=sources[1],
+        mapping_path=sources[2],
+    )["run_id"]
+
+    out = tmp_path / "warning-reports"
+    out.mkdir()
+
+    with closing(connect_database(db)) as conn:
+
+        with pytest.raises(
+            ValueError,
+            match="Unresolved financial warnings",
+        ):
+
+            review.generate_batch_review(
+                conn,
+                run,
+                DAY,
+                sources,
+                out,
+                approved=True,
+            )
+
+    assert not list(out.iterdir())
+
+
+def test_review_generation_preserved_with_distribution_enabled(
+    tmp_path, sources, monkeypatch
+):
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "true"
+    )
+
+    db = tmp_path / "review.db"
+
+    run = load_database(
+        database_path=db,
+        sales_path=sources[0],
+        returns_path=sources[1],
+        mapping_path=sources[2],
+    )["run_id"]
+
+    out = tmp_path / "review-reports"
+    out.mkdir()
+
+    with closing(connect_database(db)) as conn:
+
+        paths = review.generate_batch_review(
+            conn,
+            run,
+            DAY,
+            sources,
+            out,
+        )
+
+    wb = load_workbook(paths[1])
+
+    try:
+
+        assert wb["Sheet1"]["B26"].value == (
+            "REVIEW ONLY - NOT FOR DISTRIBUTION"
+        )
+
+    finally:
+        wb.close()

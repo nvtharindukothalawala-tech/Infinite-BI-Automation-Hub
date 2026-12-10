@@ -171,6 +171,15 @@ def load_environment():
 
     environment.update(settings)
 
+    # Financial distribution requires explicit runtime opt-in.
+    environment["INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"] = (
+        "true"
+        if os.environ.get(
+            "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"
+        ) == "true"
+        else "false"
+    )
+
     # Both services must receive the same explicit runtime destinations/token.
     for key in ("WHATSAPP_ALLOWED_TEST_GROUPS", "WHATSAPP_ALLOWED_REPORT_GROUPS", "WHATSAPP_INTERNAL_API_TOKEN"):
         if key in os.environ:

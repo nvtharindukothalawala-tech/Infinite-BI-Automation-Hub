@@ -84,7 +84,8 @@ def money_value(cents):
     return 'REVIEW' if cents is None else float(Decimal(cents)/100)
 
 
-def write_excel(path, report, rows, template, formulas):
+def write_excel(path, report, rows, template, formulas, *, approved=False):
+    status_label = "INTERNAL DAILY FINANCIAL REPORT" if approved else REVIEW_LABEL
     original = load_workbook(template, data_only=False)
     wb = Workbook()
     try:
@@ -96,7 +97,7 @@ def write_excel(path, report, rows, template, formulas):
                 for attr in ('font','fill','border','alignment','protection'):
                     setattr(b,attr,copy(getattr(a,attr)))
             ws.row_dimensions[n].height = max(source.row_dimensions[n].height or 15, 20)
-        ws['B1'] = 'REVIEW '+report['today']['date']
+        ws['B1'] = ('Gross ' if approved else 'REVIEW ')+report['today']['date']
         for c,h in enumerate(HEADERS[1:],3):
             ws.cell(1,c,h); ws.cell(1,c).alignment=Alignment(horizontal='center',vertical='center',wrap_text=True)
         ws.row_dimensions[1].height=32
@@ -111,12 +112,12 @@ def write_excel(path, report, rows, template, formulas):
         for c,w in zip('ABCDEFG',(4,43,20,13,18,22,20)):
             ws.column_dimensions[c].width=w
         ws.print_area='A1:G30'; ws.freeze_panes='C2'
-        for n,line in enumerate((REVIEW_LABEL,'Revenue: Sales Amount minus return Sale Amount (excl. VAT).', 'Bill policy provisional: distinct sales bills minus return bills per entity.', 'Export completeness not verified; see Review_Metadata for warnings.',f"Snapshot {report['run_id']} | Yesterday: {report['yesterday']['date']}"),26):
+        for n,line in enumerate((status_label,'Revenue: Sales Amount minus return Sale Amount (excl. VAT).', 'Bill policy provisional: distinct sales bills minus return bills per entity.', 'Export completeness not verified; see Review_Metadata for warnings.',f"Snapshot {report['run_id']} | Yesterday: {report['yesterday']['date']}"),26):
             ws.merge_cells(start_row=n,start_column=2,end_row=n,end_column=7)
             ws.cell(n,2,line); ws.cell(n,2).font=Font(bold=n==26,color='B91C1C' if n==26 else '475569',size=11)
             ws.row_dimensions[n].height=18
         meta=wb.create_sheet('Review_Metadata'); meta.append(['Field','Value'])
-        for key,value in [('Status',REVIEW_LABEL),('Snapshot ID',report['run_id']),('Today',report['today']['date']),('Yesterday',report['yesterday']['date']),('Revenue basis','VAT-exclusive sales less return Sale Amount'),('Bill policy',report['bill_policy']),('Source completeness','NOT VERIFIED'),('Business approval','PENDING'),('Review generated (Sri Lanka)',datetime.now(timezone(timedelta(hours=5,minutes=30))).isoformat(timespec='seconds'))]:
+        for key,value in [('Status',status_label),('Snapshot ID',report['run_id']),('Today',report['today']['date']),('Yesterday',report['yesterday']['date']),('Revenue basis','VAT-exclusive sales less return Sale Amount'),('Bill policy',report['bill_policy']),('Source completeness','NOT VERIFIED'),('Business approval','DISTRIBUTION APPROVED' if approved else 'PENDING'),('Review generated (Sri Lanka)',datetime.now(timezone(timedelta(hours=5,minutes=30))).isoformat(timespec='seconds'))]:
             meta.append([key,value])
         for line in warnings(report): meta.append(['Warning',line])
         meta.column_dimensions['A'].width=32; meta.column_dimensions['B'].width=95
@@ -124,10 +125,11 @@ def write_excel(path, report, rows, template, formulas):
         wb.save(path)
     finally:
         original.close(); wb.close()
-    verify_excel(path,rows,formulas)
+    verify_excel(path,rows,formulas,approved=approved)
 
 
-def verify_excel(path,rows,formulas):
+def verify_excel(path,rows,formulas,*,approved=False):
+    status_label = "INTERNAL DAILY FINANCIAL REPORT" if approved else REVIEW_LABEL
     wb=load_workbook(path,data_only=False)
     try:
         ws=wb['Sheet1']
@@ -137,7 +139,7 @@ def verify_excel(path,rows,formulas):
                 formula=formula_for(col,n) if formulas else None
                 expected=formula if formula else v if col=='D' else money_value(v)
                 if ws[f'{col}{n}'].value != expected: raise ValueError(f'Output mismatch: {col}{n}')
-        if ws['B26'].value != REVIEW_LABEL or ws.max_column != 7: raise ValueError('Missing review label or unexpected columns.')
+        if ws['B26'].value != status_label or ws.max_column != 7: raise ValueError('Missing review label or unexpected columns.')
     finally: wb.close()
 
 
@@ -148,15 +150,16 @@ def font(size,bold=False):
     return ImageFont.load_default()
 
 
-def write_png(path,report,rows):
+def write_png(path,report,rows,*,approved=False):
+    status_label = "INTERNAL DAILY FINANCIAL REPORT" if approved else REVIEW_LABEL
     xs=(20,610,910,1080,1310,1630,1950); top=132; rh=52
-    notes=[REVIEW_LABEL,f"Snapshot {report['run_id']} | {report['today']['date']} vs {report['yesterday']['date']} | LKR",'VAT-exclusive sales less returns. Available today vs full recorded yesterday.','Bill counts provisional; export completeness and business approval pending.']+warnings(report)
+    notes=[status_label,f"Snapshot {report['run_id']} | {report['today']['date']} vs {report['yesterday']['date']} | LKR",'VAT-exclusive sales less returns. Available today vs full recorded yesterday.',('Source export completeness not independently verified.' if approved else 'Bill counts provisional; export completeness and business approval pending.')]+warnings(report)
     footer=top+25*rh+15; height=footer+len(notes)*33+20
     with Image.new('RGB',(1970,height),'white') as im:
         draw=ImageDraw.Draw(im)
         draw.rectangle((0,0,1970,top-10),fill='#17263B')
-        draw.text((20,15),'INFINITE BI | Daily financial review',font=font(38,True),fill='white')
-        draw.text((20,67),REVIEW_LABEL,font=font(27,True),fill='#FCA5A5')
+        draw.text((20,15),'INFINITE BI | Daily financial report' if approved else 'INFINITE BI | Daily financial review',font=font(38,True),fill='white')
+        draw.text((20,67),status_label,font=font(27,True),fill='#BBF7D0' if approved else '#FCA5A5')
         def cell(i,n,label,bg,fg,bold=False):
             y=top+(n-1)*rh; draw.rectangle((xs[i],y,xs[i+1],y+rh),fill=bg,outline='#D1D5DB')
             size=27

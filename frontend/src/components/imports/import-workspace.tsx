@@ -80,7 +80,9 @@ type ExecutionResult = {
   sales_rows: number;
   returns_rows: number;
   report_count: number;
-  financial_review_only?: true;
+  financial_review_only?: boolean;
+  financial_distribution_approved?: boolean;
+  distribution_enabled?: boolean;
 };
 
 function reportUrl(result: ExecutionResult, kind: "image" | "png" | "formula" | "values") {
@@ -451,9 +453,17 @@ export function ImportWorkspace({
 
   const dailyHistory = result?.daily_history;
 
-  const reviewOnly = Boolean(dailyHistory) ||
+  const approvedFinancialReport =
+    execution?.financial_distribution_approved === true &&
+    execution?.financial_review_only === false &&
+    execution?.distribution_enabled === true;
+
+  const reviewOnly = !approvedFinancialReport && (
+    Boolean(dailyHistory) ||
     execution?.financial_review_only === true ||
-    result?.warnings.includes("Financial review only - distribution prohibited.") === true;
+    execution?.financial_review_only === false ||
+    result?.warnings.includes("Financial review only - distribution prohibited.") === true
+  );
 
   async function sendReport() {
     if (reviewOnly) return;

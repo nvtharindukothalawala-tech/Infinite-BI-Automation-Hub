@@ -378,6 +378,10 @@ from tempfile import TemporaryDirectory
 from pydantic import ConfigDict
 from backend.app.services.reports import get_report_context, get_report_file
 from src.whatsapp_gateway import validate_report_freshness, get_dispatch_record
+from src.financial_distribution import (
+    financial_distribution_enabled,
+    financial_batch_distribution_allowed,
+)
 
 
 def approved_report_groups():
@@ -402,8 +406,11 @@ class ReportDeliveryRequest(BaseModel):
 
 @router.post("/report-delivery")
 def report_delivery(payload: ReportDeliveryRequest):
-    if os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true":
-        raise HTTPException(403, "Delivery is disabled during financial review testing.")
+    if (
+        os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true"
+        and not financial_distribution_enabled()
+    ):
+        raise HTTPException(403, "Financial review distribution is disabled.")
     if any(os.getenv(key) != "true" for key in (
         "INFINITE_TRUSTED_WORKSTATION_MODE",
         "INFINITE_LOCAL_REPORTING_ENABLED",
@@ -436,8 +443,21 @@ def report_delivery(payload: ReportDeliveryRequest):
         if manifest.get("status") != "COMPLETED" or report["batch_id"] != payload.batch_id:
             raise HTTPException(409, "Report batch changed. Generate or open the latest report.")
         # Review reports must never enter the live delivery path, even after restart.
-        if manifest.get("financial_review_only", False) is not False:
-            raise HTTPException(403, "Financial review reports are not approved for distribution.")
+        if (
+            "financial_review_only" in manifest
+            or "financial_basis" in manifest
+            or "financial_distribution_approved" in manifest
+        ):
+            if not financial_batch_distribution_allowed(manifest):
+                raise HTTPException(
+                    403,
+                    "Financial report is not approved for distribution.",
+                )
+        elif os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true":
+            raise HTTPException(
+                403,
+                "Selected report is not an approved financial report.",
+            )
         # Use the archived completion timestamp, never the time of this send.
         completed = manifest["completed_at_utc"]
         validate_report_freshness(completed, config.max_report_age_hours)

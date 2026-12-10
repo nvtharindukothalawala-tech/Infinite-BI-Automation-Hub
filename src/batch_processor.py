@@ -30,6 +30,7 @@ from src.database import (
 )
 
 from src.mapping import CONFIG_PATH
+from src.financial_distribution import financial_distribution_enabled
 from src.excel_report import generate_reports
 from src.image_report import generate_image
 from src.financial_review_integration import (
@@ -136,6 +137,16 @@ def process_batch(
 
     financial_review = review_enabled()
 
+    distribution_approved = (
+        financial_review
+        and financial_distribution_enabled()
+        and require_confirmation is True
+        and expected_daily_history is not None
+        and expected_daily_history.get(
+            "historical_validation_passed"
+        ) is True
+    )
+
     if expected_daily_history is not None:
         if (
             not financial_review
@@ -239,6 +250,7 @@ def process_batch(
 
     if financial_review:
         manifest["financial_review_only"] = True
+        manifest["financial_distribution_approved"] = False
         manifest["financial_basis"] = "VAT_EXCLUSIVE_PROVISIONAL_BILL_POLICY"
     save_manifest(manifest_path, manifest)
 
@@ -343,9 +355,13 @@ def process_batch(
                     original, run_id, validation["report_date"],
                     (archived_sales, archived_returns, archived_mapping),
                     report_archive,
+                    approved=distribution_approved,
                     **review_options,
                 )
-            print("FINANCIAL REVIEW ONLY: VAT-exclusive revenue, provisional bills and ATV.")
+            if distribution_approved:
+                print("APPROVED INTERNAL FINANCIAL REPORT")
+            else:
+                print("FINANCIAL REVIEW ONLY: VAT-exclusive revenue, provisional bills and ATV.")
         else:
             # Preserve the existing legacy generation path.
             generate_reports(run_id, validation["report_date"])
@@ -390,6 +406,12 @@ def process_batch(
                 "size_bytes": path.stat().st_size,
                 "sha256": digest,
             })
+
+        if financial_review and distribution_approved:
+
+            manifest["financial_review_only"] = False
+            manifest["financial_distribution_approved"] = True
+            manifest["report_status"] = "APPROVED FOR INTERNAL DISTRIBUTION"
 
         manifest["status"] = "COMPLETED"
 
@@ -528,7 +550,7 @@ def process_batch(
     print("Google Sheets publishing: DISABLED")
     print("WhatsApp delivery: DISABLED")
     print("Export completeness: NOT VERIFIED")
-    print("Report status: DEVELOPMENT ONLY")
+    print("Report status:", manifest["report_status"])
 
     print("\nBATCH PROCESSING: SUCCESSFUL")
 

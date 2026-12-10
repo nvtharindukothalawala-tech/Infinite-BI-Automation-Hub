@@ -218,8 +218,19 @@ def execute_import(
                     "report_count": len(manifest["reports"]),
                     "report_status": manifest["report_status"],
                 })
-                if manifest.get("financial_review_only") is True:
-                    state["financial_review_only"] = True
+                if "financial_review_only" in manifest:
+
+                    from src.financial_distribution import (
+                        financial_batch_distribution_allowed,
+                    )
+
+                    allowed = financial_batch_distribution_allowed(
+                        manifest
+                    )
+
+                    state["financial_review_only"] = not allowed
+                    state["financial_distribution_approved"] = allowed
+                    state["distribution_enabled"] = allowed
 
                 save_json_atomic(
                     processing_path,
