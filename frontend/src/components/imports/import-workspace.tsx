@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { InlineHistory } from "./inline-history";
+import { HistoricalClosingManagement } from "./historical-closing-management";
 import { DeliveryHistory } from "./delivery-history";
 
 import {
@@ -13,6 +14,33 @@ import {
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 type SourceKind = "sales" | "returns";
+
+type DailyHistory = {
+  import_mode: "ONE_DAY" | "TWO_DAY";
+  report_date: string;
+  comparison_date: string;
+  sales_dates: string[];
+  returns_dates: string[];
+  historical_snapshot_required: boolean;
+  historical_validation_passed: true;
+  source_completeness_verified: false;
+  historical_snapshot: {
+    run_id: number;
+    business_date: string;
+    sales_rows: number;
+    returns_rows: number;
+    revenue_cents: number;
+    archive_integrity_verified: true;
+    transaction_replay_verified: true;
+    source_completeness_verified: false;
+  } | null;
+  historical_returns_check: {
+    checked: boolean;
+    returns_rows?: number;
+    returns_cents?: number;
+    source_completeness_verified: false;
+  } | null;
+};
 
 type ValidationResult = {
   report_date: string;
@@ -37,6 +65,7 @@ type ValidationResult = {
     transaction_count: number;
     status: string;
   }[];
+  daily_history?: DailyHistory | null;
   financial_reconciliation: boolean;
   mapping_approval: string;
   warnings: string[];
@@ -420,7 +449,10 @@ export function ImportWorkspace({
     useState<ValidationResult | null>(null);
 
 
-  const reviewOnly = execution?.financial_review_only === true ||
+  const dailyHistory = result?.daily_history;
+
+  const reviewOnly = Boolean(dailyHistory) ||
+    execution?.financial_review_only === true ||
     result?.warnings.includes("Financial review only - distribution prohibited.") === true;
 
   async function sendReport() {
@@ -648,6 +680,82 @@ export function ImportWorkspace({
         <section className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-3"><div><label htmlFor="report-date" className="block text-xs font-semibold">Reporting date</label><input id="report-date" type="date" value={reportDate} max={initialDate} disabled={busy || executing || outcomeUnknown || deliveryTesting} onChange={event=>{if(inFlight.current || outcomeUnknown || deliveryTestLock.current)return;resetValidation();setReportDate(event.target.value);}} className="rounded-lg border border-slate-300 px-3 py-2"/></div><p className="flex-1 text-xs text-slate-500">Processing confirms the selected files and date.</p><button type="button" disabled={!ready || busy || executing || outcomeUnknown || deliveryTesting || result!==null} onClick={processAndGenerate} className="flex min-w-[220px] items-center justify-center gap-2 rounded-lg bg-blue-600 px-5 py-3 font-semibold text-white disabled:bg-slate-300 disabled:text-slate-600">{busy && <LoaderCircle className="h-5 w-5 animate-spin"/>}{executing ? "Generating reports…" : busy ? "Validating…" : execution ? "Reports generated" : result ? "Replace files to continue" : "Process & Generate"}</button></section>
         {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}{outcomeUnknown && <a className="ml-3 underline" href="#processing-history">Review processing history</a>}</div>}
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{[["Sales records",result?.sales.rows ?? "—"],["Returns records",result?.returns.rows ?? "—"],["Reconciliation",result ? result.financial_reconciliation ? "Passed" : "Review" : "—"],["Report status",status]].map(([label,value])=><div key={label} className="rounded-xl border border-blue-100 bg-white p-3"><p className="text-xs text-slate-500">{label}</p><p className="text-lg font-bold">{value}</p></div>)}</div>
+        {dailyHistory && (
+          <section className="space-y-3 rounded-xl border border-blue-100 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-bold">Daily Import Validation</h2>
+              <span className="rounded-md bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900">
+                Financial review only
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Import mode</p>
+                <p className="font-semibold">
+                  {dailyHistory.import_mode === "ONE_DAY"
+                    ? "One-day export"
+                    : "Two-day export"}
+                </p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Reporting date</p>
+                <p className="font-semibold">{dailyHistory.report_date}</p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Comparison date</p>
+                <p className="font-semibold">{dailyHistory.comparison_date}</p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">Financial basis</p>
+                <p className="font-semibold">VAT exclusive</p>
+              </div>
+            </div>
+
+            {dailyHistory.historical_snapshot && (
+              <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm">
+                <p className="font-semibold text-emerald-900">
+                  Confirmed historical snapshot #{dailyHistory.historical_snapshot.run_id}
+                </p>
+
+                <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
+                  <p>Date: {dailyHistory.historical_snapshot.business_date}</p>
+                  <p>Sales rows: {dailyHistory.historical_snapshot.sales_rows}</p>
+                  <p>Return rows: {dailyHistory.historical_snapshot.returns_rows}</p>
+                  <p>
+                    Revenue: {new Intl.NumberFormat("en-LK", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    }).format(dailyHistory.historical_snapshot.revenue_cents / 100)}
+                  </p>
+                </div>
+
+                <p className="text-emerald-800">
+                  Archive integrity verified. Transaction replay verified.
+                </p>
+              </div>
+            )}
+
+            {dailyHistory.import_mode === "TWO_DAY" && (
+              <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
+                Comparison uses the uploaded two-day export.
+                {" "}
+                {dailyHistory.historical_returns_check?.checked
+                  ? "Historical return counts and amounts matched the confirmed snapshot."
+                  : "Historical returns were not checked against a confirmed snapshot."}
+              </p>
+            )}
+
+            <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-900">
+              Source export completeness is not independently verified.
+              Bill policy requires business approval.
+              Report sharing remains disabled.
+            </p>
+          </section>
+        )}
         <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
           <section className="rounded-xl border border-slate-200 bg-white p-3"><h2 className="mb-3 font-bold">Daily Revenue Report · PNG preview</h2>{execution && !previewFailed ? (
             // Existing batch-bound, integrity-checked local report proxy.
@@ -742,6 +850,10 @@ export function ImportWorkspace({
           {result && <details className="rounded-xl border border-slate-200 bg-white p-3" open={result.status!=="VALIDATED"}><summary className="cursor-pointer text-sm font-semibold">Validation details</summary><div className="mt-2 space-y-1 text-xs"><p>Report-day sales: {result.sales.report_day_rows} · Returns: {result.returns.report_day_rows}</p><p>Summary rows removed: {result.summary_rows_removed} · VAT columns excluded: {result.excluded_sales_columns.length}</p><p>Mapping approval: {result.mapping_approval}</p><p>Mapping issues: {result.mapping_issues.length}</p>{result.mapping_issues.map(issue=><p key={`${issue.dataset}-${issue.location}`}>{issue.dataset}: {issue.location} · {issue.status} · {issue.transaction_count}</p>)}{result.warnings.map(warning=><p key={warning} className="text-amber-800">{warning}</p>)}</div></details>}
           </div>
         </div>
+        <HistoricalClosingManagement
+          initialDate={initialDate}
+          disabled={busy || executing || deliveryTesting || outcomeUnknown}
+        />
         <InlineHistory />
         <section className="rounded-xl border border-slate-200 bg-white p-3"><h2 className="text-sm font-bold">Activity log</h2>{activity.length ? <div className="mt-2 flex flex-wrap gap-3 text-xs text-slate-600">{activity.map((message,i)=><span key={i} className="flex items-center gap-1"><CheckCircle2 className="h-4 w-4 text-blue-600"/>{message}</span>)}</div>:<p className="text-xs text-slate-500">No activity in this workspace yet.</p>}</section>
         <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Development only — source completeness and business approval unverified. Automatic distribution disabled. Share only with company-approved recipients after source and business approval.</p>

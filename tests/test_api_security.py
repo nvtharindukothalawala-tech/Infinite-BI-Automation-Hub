@@ -219,7 +219,34 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 32
+    assert len(operations) == 35
+
+    historical_endpoints = {
+        (
+            "/api/snapshots/daily/{business_date}/candidates",
+            "get",
+        ),
+        (
+            "/api/snapshots/daily/{business_date}/{run_id}/verify",
+            "get",
+        ),
+        (
+            "/api/snapshots/daily/{business_date}/confirm",
+            "post",
+        ),
+    }
+
+    documented = {
+        (path, method): operation
+        for path, method, operation in operations
+    }
+
+    assert historical_endpoints.issubset(documented)
+
+    for endpoint in historical_endpoints:
+        assert {"LocalAPIAccess": []} in documented[endpoint].get(
+            "security", []
+        )
 
     expected_whatsapp_operations = {
         ("/api/whatsapp/status", "get"),
@@ -247,7 +274,7 @@ def test_openapi_documentation(client):
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 30
+    ) == 33
 
     for path, _, operation in operations:
 

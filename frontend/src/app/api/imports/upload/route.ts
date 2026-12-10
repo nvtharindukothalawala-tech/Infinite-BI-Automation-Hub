@@ -23,6 +23,33 @@ const periodSchema = z.object({
   report_day_rows: z.number().int().nonnegative(),
 });
 
+const dailyHistorySchema = z.object({
+  import_mode: z.enum(["ONE_DAY", "TWO_DAY"]),
+  report_date: z.iso.date(),
+  comparison_date: z.iso.date(),
+  sales_dates: z.array(z.iso.date()),
+  returns_dates: z.array(z.iso.date()),
+  historical_snapshot_required: z.boolean(),
+  historical_validation_passed: z.literal(true),
+  source_completeness_verified: z.literal(false),
+  historical_snapshot: z.object({
+    run_id: z.number().int().positive(),
+    business_date: z.iso.date(),
+    sales_rows: z.number().int().positive(),
+    returns_rows: z.number().int().nonnegative(),
+    revenue_cents: z.number().int(),
+    archive_integrity_verified: z.literal(true),
+    transaction_replay_verified: z.literal(true),
+    source_completeness_verified: z.literal(false),
+  }).nullable(),
+  historical_returns_check: z.object({
+    checked: z.boolean(),
+    returns_rows: z.number().int().nonnegative().optional(),
+    returns_cents: z.number().int().optional(),
+    source_completeness_verified: z.literal(false),
+  }).nullable(),
+});
+
 const validationSchema = z.object({
   session_id: z.string().regex(/^[a-f0-9]{32}$/),
   validation_id: z.string().regex(/^[a-f0-9]{32}$/),
@@ -41,6 +68,7 @@ const validationSchema = z.object({
       transaction_count: z.number().int().positive(),
       status: z.enum(["BLOCKED", "UNMAPPED"]),
     })),
+    daily_history: dailyHistorySchema.nullable().optional(),
     financial_reconciliation: z.boolean(),
     mapping_approval: z.string(),
     warnings: z.array(z.string()),

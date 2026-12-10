@@ -92,15 +92,78 @@ def test_complete_one_day_batch(
 
     with closing(connect_database(db)) as conn:
 
-        closing_result = confirm_closing_snapshot(
-            conn,
-            DAY,
-            historical["run_id"],
-            archive,
-            source_confirmed=True,
+        from fastapi.testclient import TestClient
+        from backend.app.main import app
+        from backend.app.config import API_TOKEN_ENVIRONMENT_VARIABLE
+        from backend.app.services import snapshots as snapshot_service
+
+        token = "temporary-closing-test-token-1234567890"
+
+        monkeypatch.setenv(
+            API_TOKEN_ENVIRONMENT_VARIABLE, token
         )
 
-        assert closing_result["status"] == "CONFIRMED_CLOSING"
+        monkeypatch.setenv(
+            "INFINITE_DAILY_CLOSING_CONFIRM_ENABLED", "true"
+        )
+
+        monkeypatch.setattr(
+            snapshot_service, "DATABASE_PATH", db
+        )
+
+        monkeypatch.setattr(
+            snapshot_service, "ARCHIVE_DIR", archive
+        )
+
+        headers = {"X-API-Key": token}
+
+        with TestClient(
+            app,
+            base_url="http://127.0.0.1",
+        ) as client:
+
+            response = client.post(
+                f"/api/snapshots/daily/{DAY}/confirm",
+                headers=headers,
+                json={
+                    "run_id": historical["run_id"],
+                    "source_confirmed": True,
+                },
+            )
+
+            assert response.status_code == 200, response.text
+
+            closing_result = response.json()
+
+            assert closing_result["status"] == "CONFIRMED_CLOSING"
+            assert closing_result["user_source_confirmed"] is True
+            assert closing_result["archive_integrity_verified"] is True
+            assert closing_result["transaction_replay_verified"] is True
+            assert closing_result["source_completeness_verified"] is False
+            assert closing_result["distribution_enabled"] is False
+
+            repeated = client.post(
+                f"/api/snapshots/daily/{DAY}/confirm",
+                headers=headers,
+                json={
+                    "run_id": historical["run_id"],
+                    "source_confirmed": True,
+                },
+            )
+
+            assert repeated.status_code == 409
+
+        registered = conn.execute(
+            """
+            SELECT run_id, status
+            FROM daily_snapshot_registry
+            WHERE business_date = ?
+            """,
+            (DAY,),
+        ).fetchone()
+
+        assert registered[0] == historical["run_id"]
+        assert registered[1] == "CONFIRMED_CLOSING"
 
     incoming = tmp_path / "current"
     incoming.mkdir()
@@ -233,4 +296,3 @@ def test_complete_one_day_batch(
         assert conn.execute(
             "SELECT COUNT(*) FROM fact_sales"
         ).fetchone()[0] == 5
-

@@ -165,3 +165,154 @@ def snapshot_reporting_dates(
         )
 
     return result
+
+
+# Daily historical closing management
+
+import os
+from datetime import date
+
+from backend.app.schemas.snapshots import (
+    DailySnapshotCandidateResponse,
+)
+
+
+@router.get(
+    "/daily/{business_date}/candidates",
+    response_model=DailySnapshotCandidateResponse,
+    summary="List daily historical closing candidates",
+)
+def daily_snapshot_candidates(business_date: date):
+
+    if (
+        os.getenv("INFINITE_DAILY_IMPORT_ENABLED") != "true"
+        or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") != "true"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Historical closing management is disabled.",
+        )
+
+    return execute_query(
+        snapshots.list_daily_snapshot_candidates,
+        business_date.isoformat(),
+    )
+
+from src.daily_snapshot_registry import DailySnapshotError
+
+from backend.app.schemas.snapshots import (
+    DailySnapshotVerificationResponse,
+)
+
+
+@router.get(
+    "/daily/{business_date}/{run_id}/verify",
+    response_model=DailySnapshotVerificationResponse,
+    summary="Verify historical snapshot archive",
+)
+def verify_daily_snapshot_archive(
+    business_date: date,
+    run_id: Annotated[int, Path(ge=1)],
+):
+
+    if (
+        os.getenv("INFINITE_DAILY_IMPORT_ENABLED") != "true"
+        or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") != "true"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Historical verification is disabled.",
+        )
+
+    try:
+
+        return snapshots.verify_daily_snapshot(
+            business_date.isoformat(),
+            run_id,
+        )
+
+    except DailySnapshotError:
+
+        raise HTTPException(
+            status_code=409,
+            detail="Historical archive verification failed.",
+        ) from None
+
+    except (sqlite3.Error, OSError):
+
+        raise HTTPException(
+            status_code=503,
+            detail="Historical verification resources unavailable.",
+        ) from None
+
+    except (ValueError, TypeError, KeyError):
+
+        raise HTTPException(
+            status_code=409,
+            detail="Invalid historical archive metadata.",
+        ) from None
+
+from backend.app.schemas.snapshots import (
+    DailyClosingConfirmationRequest,
+    DailyClosingConfirmationResponse,
+)
+
+
+@router.post(
+    "/daily/{business_date}/confirm",
+    response_model=DailyClosingConfirmationResponse,
+    summary="Confirm a historical business closing snapshot",
+)
+def confirm_daily_snapshot(
+    business_date: date,
+    payload: DailyClosingConfirmationRequest,
+):
+
+    if (
+        os.getenv("INFINITE_DAILY_IMPORT_ENABLED") != "true"
+        or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") != "true"
+        or os.getenv("INFINITE_DAILY_CLOSING_CONFIRM_ENABLED") != "true"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Historical closing confirmation is disabled.",
+        )
+
+    if payload.source_confirmed is not True:
+
+        raise HTTPException(
+            status_code=422,
+            detail="Explicit source confirmation is required.",
+        )
+
+    try:
+
+        return snapshots.confirm_daily_closing(
+            business_date.isoformat(),
+            payload.run_id,
+            payload.source_confirmed,
+        )
+
+    except DailySnapshotError:
+
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Closing confirmation rejected. "
+                "Check registry, date, archive and snapshot status."
+            ),
+        ) from None
+
+    except (sqlite3.Error, OSError):
+
+        raise HTTPException(
+            status_code=503,
+            detail="Closing confirmation resources unavailable.",
+        ) from None
+
+    except (ValueError, TypeError, KeyError):
+
+        raise HTTPException(
+            status_code=409,
+            detail="Invalid historical closing metadata.",
+        ) from None
