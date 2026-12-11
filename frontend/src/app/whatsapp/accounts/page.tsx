@@ -17,6 +17,18 @@ const listSchema = z.object({ accounts: z.array(accountSchema), activeAccountId:
   return ids.size === value.accounts.length && (value.activeAccountId === null || ids.has(value.activeAccountId));
 });
 const createSchema = z.object({ account: publicAccount }).strict();
+const statusSchema = z.object({ account: accountSchema }).strict();
+const statusDisplay: Record<z.infer<typeof accountSchema>["status"], { label: string; color: string }> = {
+  ready: { label: "Connected", color: "bg-emerald-50 text-emerald-800" },
+  disconnected: { label: "Disconnected", color: "bg-slate-100 text-slate-700" },
+  initializing: { label: "Connecting", color: "bg-blue-50 text-blue-800" },
+  qr_ready: { label: "Authentication required", color: "bg-amber-50 text-amber-900" },
+  authenticated: { label: "Authenticated", color: "bg-blue-50 text-blue-800" },
+  disconnecting: { label: "Disconnecting", color: "bg-amber-50 text-amber-900" },
+  auth_failure: { label: "Authentication failed", color: "bg-red-50 text-red-800" },
+  error: { label: "Connection error", color: "bg-red-50 text-red-800" },
+};
+type RowCheck = { pending: boolean; error: string; checkedAt?: string };
 const endpoint = "/api/whatsapp/accounts";
 const requestHeaders = { "X-Import-Request": "1" };
 
@@ -33,10 +45,19 @@ export default function WhatsAppAccountsPage() {
   const lock = useRef(false);
   const requestRef = useRef<AbortController | null>(null);
   const mounted = useRef(false);
+  const statusRequests = useRef(new Map<string, AbortController>());
+  const [rowChecks, setRowChecks] = useState<Record<string, RowCheck>>({});
+
+  const cancelStatusRequests = useCallback(() => {
+    for (const controller of statusRequests.current.values()) controller.abort();
+    statusRequests.current.clear();
+  }, []);
 
   const refresh = useCallback(async () => {
     if (lock.current) return;
     requestRef.current?.abort();
+    cancelStatusRequests();
+    setRowChecks({});
     const controller = new AbortController();
     requestRef.current = controller;
     setLoading(true);
@@ -55,9 +76,10 @@ export default function WhatsAppAccountsPage() {
         setError(failure instanceof Error && failure.message === "Account management is disabled for this runtime." ? failure.message : "Account list unavailable. Refresh to try again.");
       }
     } finally {
+      if (requestRef.current === controller) requestRef.current = null;
       if (!controller.signal.aborted && mounted.current) setLoading(false);
     }
-  }, []);
+  }, [cancelStatusRequests]);
 
   useEffect(() => {
     mounted.current = true;
@@ -66,8 +88,33 @@ export default function WhatsAppAccountsPage() {
       mounted.current = false;
       window.clearTimeout(timer);
       requestRef.current?.abort();
+      cancelStatusRequests();
     };
-  }, [refresh]);
+  }, [refresh, cancelStatusRequests]);
+
+  async function refreshStatus(id: string) {
+    if (lock.current || requestRef.current || loading || !accounts?.some(a => a.id === id) || statusRequests.current.has(id)) return;
+    const controller = new AbortController();
+    statusRequests.current.set(id, controller);
+    const current = () => mounted.current && !controller.signal.aborted && statusRequests.current.get(id) === controller;
+    setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: true, error: "" } }));
+    try {
+      const response = await fetch(`${endpoint}/${id}/status`, {
+        headers: requestHeaders, cache: "no-store", redirect: "error",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+      });
+      if (response.status !== 200) throw new Error("Status unavailable");
+      const result = statusSchema.parse(await response.json());
+      if (result.account.id !== id) throw new Error("Identity mismatch");
+      if (!current()) return;
+      setAccounts(previous => previous?.map(account => account.id === id ? result.account : account) ?? null);
+      setRowChecks(previous => ({ ...previous, [id]: { pending: false, error: "", checkedAt: new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Colombo" }) } }));
+    } catch {
+      if (current()) setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: false, error: "Status unavailable. Last known state shown." } }));
+    } finally {
+      if (statusRequests.current.get(id) === controller) statusRequests.current.delete(id);
+    }
+  }
 
   async function register() {
     if (lock.current || loading || accounts === null || uncertain) return;
@@ -100,6 +147,8 @@ export default function WhatsAppAccountsPage() {
     } catch {
       if (mounted.current) {
         setUncertain(true);
+        cancelStatusRequests();
+        setRowChecks({});
         setAccounts(null);
         setNotice("Registration outcome unverified. Refresh the list and review the accounts before allowing another registration.");
       }
@@ -158,6 +207,7 @@ export default function WhatsAppAccountsPage() {
             </section>
           ))}
         </div>
+        <p className="text-xs text-slate-600">Counts reflect the last successfully retrieved states. Refresh an account to check its current status.</p>
         <section aria-labelledby="registered-accounts" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="registered-accounts" className="font-bold">Registered accounts</h2>
@@ -172,8 +222,17 @@ export default function WhatsAppAccountsPage() {
                 {accounts?.map(account => (
                   <tr key={account.id} className="border-t border-slate-200">
                     <td className="p-3 break-words font-medium">{account.label}</td>
-                    <td className="p-3">{account.status.replaceAll("_", " ")}</td>
-                    <td className="p-3 text-slate-500">Connection controls pending</td>
+                    <td className="space-y-1 p-3">
+                      <span className={`inline-block rounded-full px-3 py-1 text-xs font-semibold ${statusDisplay[account.status].color}`}>{statusDisplay[account.status].label}</span>
+                      <p className="text-xs text-slate-600">Authenticated: {account.authenticated ? "Yes" : "No"}</p>
+                      {account.initializing && <p className="text-xs text-blue-700">Initialization in progress</p>}
+                      {rowChecks[account.id]?.checkedAt && <p className="text-xs text-slate-500">Last checked: {rowChecks[account.id].checkedAt} (Sri Lanka)</p>}
+                      {rowChecks[account.id]?.error && <p role="alert" className="text-xs text-red-700">{rowChecks[account.id].error}</p>}
+                    </td>
+                    <td className="space-y-1 p-3">
+                      <button type="button" aria-label={`Refresh status for ${account.label}`} disabled={loading || saving || rowChecks[account.id]?.pending} onClick={() => void refreshStatus(account.id)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700 disabled:opacity-50">{rowChecks[account.id]?.pending ? "Checking…" : "Refresh status"}</button>
+                      <p className="text-xs text-slate-500">Connection controls pending</p>
+                    </td>
                   </tr>
                 ))}
                 {(!accounts || accounts.length === 0) && <tr><td colSpan={3} className="p-6 text-center text-slate-600">{loading ? "Loading accounts…" : accounts === null ? "Account list unavailable." : "No registered accounts."}</td></tr>}
