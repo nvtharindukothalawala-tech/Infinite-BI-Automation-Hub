@@ -1,0 +1,109 @@
+import "server-only";
+
+import { getLocalRuntime } from "@/lib/config/local-runtime";
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+
+const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer" };
+const identity = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+const label = z.string().trim().min(1).max(80);
+const publicAccount = z.object({ id: identity, label }).strict();
+const account = publicAccount.extend({
+  status: z.enum(["disconnected", "initializing", "qr_ready", "authenticated", "ready", "auth_failure", "error", "disconnecting"]),
+  connected: z.boolean(), authenticated: z.boolean(), qrReady: z.boolean(), initializing: z.boolean(),
+}).strict().refine(a => a.connected === (a.status === "ready") && (!a.connected || a.authenticated) && (!a.qrReady || (a.status === "qr_ready" && !a.authenticated)));
+const listSchema = z.object({ accounts: z.array(account), activeAccountId: identity.nullable() }).strict().refine(value => {
+  const ids = new Set(value.accounts.map(a => a.id));
+  return ids.size === value.accounts.length && (value.activeAccountId === null || ids.has(value.activeAccountId));
+});
+const createSchema = z.object({ account: publicAccount }).strict();
+const statusSchema = z.object({ account }).strict();
+const createInput = z.object({ label }).strict();
+const emptyInput = z.object({}).strict();
+const deliveryFlags = ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"];
+
+export type AccountOperation = "list" | "create" | "status" | "connect" | "disconnect" | "reconnect";
+const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, connect: 210000, disconnect: 75000, reconnect: 270000 };
+
+function fail(error: string, status: number) {
+  return NextResponse.json({ error }, { status, headers });
+}
+
+async function readBounded(body: ReadableStream<Uint8Array> | null, limit: number): Promise<string> {
+  if (!body) throw new Error("Missing body");
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error("Body too large");
+      }
+      chunks.push(value);
+    }
+    return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function handleAccountRequest(request: NextRequest, operation: AccountOperation, id?: string) {
+  const post = operation !== "list" && operation !== "status";
+  const uncertain = "Account operation outcome unverified. Refresh account status before retrying.";
+  try {
+    const local = getLocalRuntime();
+    if (process.env.WHATSAPP_V2_ACCOUNT_MODE !== "true" ||
+        process.env.INFINITE_TRUSTED_WORKSTATION_MODE !== "true" ||
+        (process.env.INFINITE_RUNTIME_PROFILE ?? "local") !== "local" ||
+        deliveryFlags.some(key => (process.env[key] ?? "false") !== "false")) {
+      return fail("V2 account management is disabled.", 403);
+    }
+    if (request.method !== (post ? "POST" : "GET") ||
+        request.headers.get("host") !== local.frontendHost ||
+        request.headers.get("sec-fetch-site") !== "same-origin" ||
+        request.headers.get("x-import-request") !== "1" ||
+        (post && request.headers.get("origin") !== local.frontendOrigin) ||
+        request.nextUrl.search !== "") {
+      return fail("Request rejected.", 403);
+    }
+    const token = process.env.INFINITE_REPORT_API_TOKEN;
+    if (!token || token.length < 32 || !/^[\x21-\x7e]+$/.test(token)) return fail("API authorization unavailable.", 503);
+    const base = operation === "list" || operation === "create";
+    if (base ? id !== undefined : !identity.safeParse(id).success) return fail("Invalid account ID.", 400);
+    let payload: object | undefined;
+    if (post) {
+      if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return fail("JSON required.", 415);
+      try {
+        const data: unknown = JSON.parse(await readBounded(request.body, 4096));
+        payload = (operation === "create" ? createInput : emptyInput).parse(data);
+      } catch {
+        return fail("Invalid account request.", 400);
+      }
+    }
+    const path = "/api/whatsapp/accounts" + (base ? "" : `/${id}/${operation}`);
+    const response = await fetch(local.backendUrl + path, {
+      method: post ? "POST" : "GET",
+      headers: { "X-API-Key": token, Accept: "application/json", ...(post ? { "Content-Type": "application/json" } : {}) },
+      body: post ? JSON.stringify(payload) : undefined,
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(timeouts[operation]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if ([400, 403, 404, 409, 422].includes(response.status)) return fail("Account request rejected.", response.status);
+      return fail(post ? uncertain : "Account service unavailable.", 503);
+    }
+    if (response.status !== (operation === "create" ? 201 : 200)) throw new Error("Invalid response status");
+    const data: unknown = JSON.parse(await readBounded(response.body, 1024 * 1024));
+    if (operation === "list") return NextResponse.json(listSchema.parse(data), { headers });
+    if (operation === "create") return NextResponse.json(createSchema.parse(data), { status: 201, headers });
+    const result = statusSchema.parse(data);
+    if (result.account.id !== id) throw new Error("Account identity mismatch");
+    return NextResponse.json(result, { headers });
+  } catch {
+    return fail(post ? uncertain : "Account service unavailable.", 503);
+  }
+}

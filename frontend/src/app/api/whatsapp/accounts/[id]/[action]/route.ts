@@ -1,0 +1,23 @@
+import "server-only";
+import { NextRequest, NextResponse } from "next/server";
+import { handleAccountRequest } from "@/lib/api/whatsapp-accounts";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+type Context = { params: Promise<{ id: string; action: string }> };
+function rejected() {
+  return NextResponse.json({ error: "Account operation not found." }, { status: 404, headers: { "Cache-Control": "no-store" } });
+}
+
+export async function GET(request: NextRequest, context: Context) {
+  const { id, action } = await context.params;
+  if (action !== "status") return rejected();
+  return handleAccountRequest(request, "status", id);
+}
+
+export async function POST(request: NextRequest, context: Context) {
+  const { id, action } = await context.params;
+  if (action !== "connect" && action !== "disconnect" && action !== "reconnect") return rejected();
+  return handleAccountRequest(request, action, id);
+}
