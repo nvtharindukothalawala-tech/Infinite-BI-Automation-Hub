@@ -1,0 +1,143 @@
+"""Mock-only tests; no account registry, browser or external service required."""
+import io
+import json
+import urllib.request
+from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
+
+import pytest
+from fastapi import HTTPException
+from backend.app.services import whatsapp_accounts as transport
+
+ID = "01234567-89ab-4cde-8123-456789abcdef"
+TOKEN = "test-" + "a" * 32
+ACCOUNT = dict(id=ID, label="Demo", status="disconnected", connected=False,
+               authenticated=False, qrReady=False, initializing=False)
+
+
+@pytest.fixture(autouse=True)
+def environment(monkeypatch):
+    for key in transport.DELIVERY_FLAGS:
+        monkeypatch.setenv(key, "false")
+    for key, value in {
+        "WHATSAPP_V2_ACCOUNT_MODE": "true",
+        "INFINITE_TRUSTED_WORKSTATION_MODE": "true",
+        "INFINITE_RUNTIME_PROFILE": "local",
+        "WHATSAPP_SERVICE_URL": transport.SERVICE_URL,
+        "WHATSAPP_INTERNAL_API_TOKEN": TOKEN,
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(urllib.request, "build_opener", Mock(side_effect=AssertionError("Unexpected network access")))
+
+
+def mocked(monkeypatch, payload, status=200):
+    response = io.BytesIO(json.dumps(payload).encode())
+    response.status = status
+    opener = Mock()
+    opener.open.return_value = response
+    build = Mock(return_value=opener)
+    monkeypatch.setattr(urllib.request, "build_opener", build)
+    return opener, build
+
+
+@pytest.mark.parametrize("operation,method,suffix,timeout", [
+    ("list", "GET", "", 5), ("create", "POST", "", 10),
+    ("status", "GET", "/status", 5), ("connect", "POST", "/connect", 195),
+    ("disconnect", "POST", "/disconnect", 60), ("reconnect", "POST", "/reconnect", 255),
+])
+def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
+    kwargs = {} if operation in ("list", "create") else {"account_id": ID}
+    payload = {"account": dict(ACCOUNT, private="secret")}
+    if operation == "list":
+        payload = {"accounts": [dict(ACCOUNT, private="secret")], "activeAccountId": ID}
+    if operation == "create":
+        kwargs["label"] = " Demo "
+    opener, build = mocked(monkeypatch, payload, 201 if operation == "create" else 200)
+    result = transport.account_request(operation, **kwargs)
+    request = opener.open.call_args.args[0]
+    assert request.full_url == transport.SERVICE_URL + transport.ACCOUNT_PATH + ("/" + ID if suffix else "") + suffix
+    assert request.get_method() == method
+    assert request.get_header("X-whatsapp-token") == TOKEN
+    assert opener.open.call_args.kwargs == {"timeout": timeout}
+    assert "private" not in str(result)
+    assert build.call_args.args[0].proxies == {}
+    assert build.call_args.args[1].redirect_request(request, None, 302, "Found", {}, "https://example.invalid") is None
+    if operation == "create":
+        assert json.loads(request.data) == {"label": "Demo"}
+        assert result == {"account": {"id": ID, "label": "Demo"}}
+
+
+@pytest.mark.parametrize("key,value", [
+    ("WHATSAPP_V2_ACCOUNT_MODE", "false"), ("INFINITE_TRUSTED_WORKSTATION_MODE", "false"),
+    ("INFINITE_RUNTIME_PROFILE", "isolated"), ("WHATSAPP_SERVICE_URL", "http://example.invalid"),
+    ("WHATSAPP_INTERNAL_API_TOKEN", "short"), ("WHATSAPP_INTERNAL_API_TOKEN", "a" * 32 + "\n"),
+    *[(key, "true") for key in transport.DELIVERY_FLAGS],
+])
+def test_configuration_rejected(monkeypatch, key, value):
+    monkeypatch.setenv(key, value)
+    with pytest.raises(HTTPException):
+        transport.account_request("list")
+    urllib.request.build_opener.assert_not_called()
+
+
+@pytest.mark.parametrize("operation,kwargs", [
+    ("qr", {"account_id": ID}), ("select", {"account_id": ID}), ("send", {}),
+    ("status", {"account_id": "../health"}), ("list", {"account_id": ID}),
+    ("create", {"label": " "}), ("create", {"label": "a" * 81}),
+    ("create", {"label": "\U0001f600" * 41}), ("connect", {"account_id": ID, "label": "x"}),
+])
+def test_invalid_requests(operation, kwargs):
+    with pytest.raises(HTTPException) as result:
+        transport.account_request(operation, **kwargs)
+    assert result.value.status_code == 400
+    urllib.request.build_opener.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [
+    {"accounts": [ACCOUNT, ACCOUNT], "activeAccountId": None},
+    {"accounts": [], "activeAccountId": ID},
+    {"accounts": [dict(ACCOUNT, connected=True)], "activeAccountId": None},
+    {"accounts": [dict(ACCOUNT, initializing=1)], "activeAccountId": None},
+    {"accounts": []},
+])
+def test_invalid_list(monkeypatch, payload):
+    mocked(monkeypatch, payload)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("list")
+    assert result.value.status_code == 503
+
+
+def test_wrong_identity(monkeypatch):
+    mocked(monkeypatch, {"account": dict(ACCOUNT, id="11234567-89ab-4cde-8123-456789abcdef")})
+    with pytest.raises(HTTPException):
+        transport.account_request("status", account_id=ID)
+
+
+@pytest.mark.parametrize("code", [302, 401, 400, 404, 409, 500, 503])
+def test_http_errors(monkeypatch, code):
+    opener, _ = mocked(monkeypatch, {})
+    opener.open.side_effect = HTTPError(transport.SERVICE_URL, code, TOKEN, {}, None)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("connect", account_id=ID)
+    assert result.value.status_code == (code if code in (400, 404, 409) else 503)
+    assert TOKEN not in result.value.detail
+    assert opener.open.call_count == 1
+
+
+def test_uncertain_mutation_not_retried(monkeypatch):
+    opener, _ = mocked(monkeypatch, {})
+    opener.open.side_effect = URLError(TOKEN)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("create", label="Demo")
+    assert "unverified" in result.value.detail
+    assert TOKEN not in result.value.detail
+    assert opener.open.call_count == 1
+
+
+def test_oversized_response(monkeypatch):
+    opener, _ = mocked(monkeypatch, {})
+    response = io.BytesIO(b" " * (transport.MAX_RESPONSE_BYTES + 1))
+    response.status = 200
+    opener.open.return_value = response
+    with pytest.raises(HTTPException):
+        transport.account_request("list")

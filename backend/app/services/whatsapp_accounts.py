@@ -1,0 +1,147 @@
+"""Restricted internal transport for V2 account management (no delivery)."""
+
+import json
+import os
+import re
+import urllib.request
+from urllib.error import HTTPError, URLError
+
+from fastapi import HTTPException
+
+
+SERVICE_URL = "http://127.0.0.1:3100"
+ACCOUNT_PATH = "/api/whatsapp/accounts"
+UUID_PATTERN = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+DELIVERY_FLAGS = (
+    "WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED",
+    "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED",
+    "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED",
+)
+OPERATIONS = {
+    "list": ("GET", "", 5),
+    "create": ("POST", "", 10),
+    "status": ("GET", "/status", 5),
+    "connect": ("POST", "/connect", 195),
+    "disconnect": ("POST", "/disconnect", 60),
+    "reconnect": ("POST", "/reconnect", 255),
+}
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _configuration():
+    if (
+        os.getenv("WHATSAPP_V2_ACCOUNT_MODE") != "true"
+        or os.getenv("INFINITE_TRUSTED_WORKSTATION_MODE") != "true"
+        or os.getenv("INFINITE_RUNTIME_PROFILE", "local") != "local"
+        or any(os.getenv(key, "false") != "false" for key in DELIVERY_FLAGS)
+    ):
+        raise HTTPException(403, "V2 account management is disabled.")
+    token = os.getenv("WHATSAPP_INTERNAL_API_TOKEN", "")
+    if (len(token) < 32 or any(not 33 <= ord(c) <= 126 for c in token)
+            or os.getenv("WHATSAPP_SERVICE_URL", SERVICE_URL) != SERVICE_URL):
+        raise HTTPException(503, "Account service configuration unavailable.")
+    return token
+
+
+def _identity(value):
+    return isinstance(value, str) and UUID_PATTERN.fullmatch(value) is not None
+
+
+def _account(value, status=True):
+    if not isinstance(value, dict) or not _identity(value.get("id")):
+        raise ValueError("Invalid account identity")
+    label = value.get("label")
+    if not isinstance(label, str) or not label.strip() or len(label.encode("utf-16-le")) // 2 > 80:
+        raise ValueError("Invalid label")
+    result = {"id": value["id"], "label": label}
+    if status:
+        state = value.get("status")
+        if state not in ("disconnected", "initializing", "qr_ready", "authenticated", "ready", "auth_failure", "error", "disconnecting"):
+            raise ValueError("Invalid status")
+        result["status"] = state
+        for key in ("connected", "authenticated", "qrReady", "initializing"):
+            if type(value.get(key)) is not bool:
+                raise ValueError("Invalid status flag")
+            result[key] = value[key]
+        if result["connected"] != (state == "ready"):
+            raise ValueError("Inconsistent connection state")
+        if result["connected"] and not result["authenticated"]:
+            raise ValueError("Inconsistent authentication state")
+        if result["qrReady"] and (state != "qr_ready" or result["authenticated"]):
+            raise ValueError("Inconsistent QR state")
+    return result
+
+
+def _response(data, operation, account_id):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid response")
+    if operation == "list":
+        if not isinstance(data.get("accounts"), list) or "activeAccountId" not in data:
+            raise ValueError("Invalid list")
+        accounts = [_account(item) for item in data["accounts"]]
+        ids = {item["id"] for item in accounts}
+        active = data["activeAccountId"]
+        if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
+            raise ValueError("Invalid account selection")
+        return {"accounts": accounts, "activeAccountId": active}
+    account = _account(data.get("account"), status=operation != "create")
+    if account_id is not None and account["id"] != account_id:
+        raise ValueError("Account identity mismatch")
+    return {"account": account}
+
+
+def account_request(operation: str, *, account_id: str | None = None, label: str | None = None):
+    """Issue one allowlisted request; never retry an uncertain mutation."""
+    token = _configuration()
+    if operation not in OPERATIONS:
+        raise HTTPException(400, "Invalid account operation.")
+    method, suffix, timeout = OPERATIONS[operation]
+    if operation in ("list", "create"):
+        if account_id is not None:
+            raise HTTPException(400, "Unexpected account ID.")
+        path = ACCOUNT_PATH
+    else:
+        if not _identity(account_id):
+            raise HTTPException(400, "Invalid account ID.")
+        path = f"{ACCOUNT_PATH}/{account_id}{suffix}"
+    body = None
+    if operation == "create":
+        try:
+            valid = isinstance(label, str) and bool(label.strip()) and len(label.strip().encode("utf-16-le")) // 2 <= 80
+        except UnicodeError:
+            valid = False
+        if not valid:
+            raise HTTPException(400, "Invalid account label.")
+        body = json.dumps({"label": label.strip()}).encode("utf-8")
+    elif label is not None:
+        raise HTTPException(400, "Unexpected account label.")
+    elif method == "POST":
+        body = b"{}"
+    headers = {"Accept": "application/json", "X-WhatsApp-Token": token}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(SERVICE_URL + path, data=body, headers=headers, method=method)
+    failure = ("Account operation outcome unverified. Refresh account status before retrying."
+               if method == "POST" else "Account service unavailable.")
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+        with opener.open(request, timeout=timeout) as response:
+            if response.status != (201 if operation == "create" else 200):
+                raise ValueError("Unexpected response status")
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ValueError("Response too large")
+            return _response(json.loads(raw.decode("utf-8")), operation, account_id)
+    except HTTPError as error:
+        code = error.code
+        error.close()
+        if code in (400, 404, 409):
+            raise HTTPException(code, "Account request rejected.") from None
+        raise HTTPException(503, failure) from None
+    except (URLError, OSError, ValueError, TypeError, RecursionError):
+        raise HTTPException(503, failure) from None
