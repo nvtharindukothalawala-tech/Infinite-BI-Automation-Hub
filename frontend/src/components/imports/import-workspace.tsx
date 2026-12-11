@@ -215,20 +215,24 @@ export function ImportWorkspace({
   const preferencesKey = "infinite-bi-whatsapp-live-v2";
 
   useEffect(() => {
-    try {
-      const saved = JSON.parse(
-        localStorage.getItem(preferencesKey) || "null"
-      );
+    let cancelled = false;
 
-      if (saved) {
+    queueMicrotask(() => {
+      if (cancelled) return;
+      try {
+        const saved = JSON.parse(
+          localStorage.getItem(preferencesKey) || "null"
+        );
 
-        if (typeof saved.caption === "string") {
+        if (saved && typeof saved.caption === "string") {
           setCaption(saved.caption.slice(0, 500));
         }
+      } catch {
+        // Local preferences are optional.
       }
-    } catch {
-      // Local preferences are optional.
-    }
+    });
+
+    return () => { cancelled = true; };
   }, []);
 
   function savePreferences(
@@ -398,9 +402,10 @@ export function ImportWorkspace({
   }
 
   useEffect(() => {
-    void refreshWhatsApp();
+    const timer = window.setTimeout(() => void refreshWhatsApp(), 0);
 
     return () => {
+      window.clearTimeout(timer);
       whatsappRequest.current?.abort();
     };
   }, []);
