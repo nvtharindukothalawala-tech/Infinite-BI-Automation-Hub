@@ -1,4 +1,4 @@
-﻿"use strict";
+"use strict";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -392,4 +392,202 @@ test("rejects unknown and malformed accounts", async t => {
     );
 
     assert.equal(unknown.status, 404);
+});
+
+
+test("rejects unauthorized access to every account endpoint", async t => {
+    const { request, clients } = await setup(t);
+
+    const first = (
+        await request("POST", "", { label: "Primary" })
+    ).body.account.id;
+
+    const second = (
+        await request("POST", "", { label: "Secondary" })
+    ).body.account.id;
+
+    await request("POST", `/${first}/select`);
+    await request("POST", `/${first}/connect`);
+
+    const originalClient = clients.get(first);
+    originalClient.emit("qr", "private-test-qr");
+
+    const before = await request("GET");
+
+    const routes = [
+        ["GET", "", undefined],
+        ["POST", "", { label: "Unauthorized" }],
+        ["POST", `/${second}/select`, undefined],
+        ["GET", `/${first}/status`, undefined],
+        ["GET", `/${first}/qr`, undefined],
+        ["POST", `/${second}/connect`, undefined],
+        ["POST", `/${first}/disconnect`, undefined],
+        ["POST", `/${first}/reconnect`, undefined]
+    ];
+
+    for (const token of [null, "incorrect-token"]) {
+        for (const [method, route, body] of routes) {
+            const result = await request(
+                method,
+                route,
+                body,
+                token
+            );
+
+            assert.equal(
+                result.status,
+                401,
+                `${method} ${route} must reject unauthorized access`
+            );
+
+            assert.deepEqual(result.body, {
+                error: "Unauthorized"
+            });
+        }
+    }
+
+    const after = await request("GET");
+
+    assert.deepEqual(after.body, before.body);
+    assert.equal(after.body.accounts.length, 2);
+    assert.equal(after.body.activeAccountId, first);
+    assert.equal(clients.get(first), originalClient);
+    assert.equal(clients.has(second), false);
+    assert.equal(Boolean(originalClient.destroyed), false);
+
+    const qr = await request("GET", `/${first}/qr`);
+
+    assert.equal(qr.body.qr, "private-test-qr");
+});
+
+test("does not expose private session information in account status", async t => {
+    const { request, clients } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    await request("POST", `/${id}/connect`);
+
+    clients.get(id).emit("qr", "sensitive-test-qr");
+
+    const expectedKeys = [
+        "id",
+        "label",
+        "status",
+        "connected",
+        "authenticated",
+        "qrReady",
+        "initializing"
+    ].sort();
+
+    const status = await request("GET", `/${id}/status`);
+    const listed = await request("GET");
+
+    assert.equal(status.status, 200);
+    assert.equal(listed.status, 200);
+
+    assert.deepEqual(
+        Object.keys(status.body.account).sort(),
+        expectedKeys
+    );
+
+    assert.deepEqual(
+        Object.keys(listed.body.accounts[0]).sort(),
+        expectedKeys
+    );
+
+    assert.equal(status.body.account.qrReady, true);
+
+    for (const result of [status, listed]) {
+        const serialized = JSON.stringify(result.body);
+
+        assert.equal(
+            serialized.includes("sensitive-test-qr"),
+            false
+        );
+
+        assert.equal(
+            serialized.includes(TOKEN),
+            false
+        );
+
+        assert.equal(result.cacheControl, "no-store");
+    }
+});
+
+test("prevents stale QR exposure across authentication and reconnect", async t => {
+    const { request, clients } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    await request("POST", `/${id}/connect`);
+
+    const oldClient = clients.get(id);
+
+    oldClient.emit("qr", "original-test-qr");
+
+    const initial = await request("GET", `/${id}/qr`);
+
+    assert.equal(initial.body.qr, "original-test-qr");
+
+    oldClient.emit("authenticated");
+    oldClient.emit("qr", "outdated-test-qr");
+
+    const authenticated = await request(
+        "GET",
+        `/${id}/qr`
+    );
+
+    assert.equal(authenticated.body.qrAvailable, false);
+    assert.equal(authenticated.body.qr, null);
+
+    const disconnected = await request(
+        "POST",
+        `/${id}/disconnect`
+    );
+
+    assert.equal(disconnected.status, 200);
+
+    const disconnectedQR = await request(
+        "GET",
+        `/${id}/qr`
+    );
+
+    assert.equal(disconnectedQR.body.qr, null);
+
+    const reconnected = await request(
+        "POST",
+        `/${id}/reconnect`
+    );
+
+    assert.equal(reconnected.status, 200);
+
+    const newClient = clients.get(id);
+
+    assert.notEqual(newClient, oldClient);
+
+    oldClient.emit("qr", "stale-client-qr");
+
+    const stale = await request("GET", `/${id}/qr`);
+
+    assert.equal(stale.body.qrAvailable, false);
+    assert.equal(stale.body.qr, null);
+
+    newClient.emit("qr", "new-client-qr");
+
+    const fresh = await request("GET", `/${id}/qr`);
+
+    assert.equal(fresh.body.qrAvailable, true);
+    assert.equal(fresh.body.qr, "new-client-qr");
 });

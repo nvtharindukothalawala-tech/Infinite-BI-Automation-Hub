@@ -19,28 +19,46 @@ SERVICE_URL = "http://127.0.0.1:3100"
 
 
 def service_get(endpoint: str):
+    # Never forward the internal token to a caller-controlled destination.
+    if endpoint not in ("/api/whatsapp/status", "/api/whatsapp/groups"):
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp service unavailable.",
+        )
+
+    token = os.getenv("WHATSAPP_INTERNAL_API_TOKEN", "")
+    if len(token) < 32 or any(not 33 <= ord(char) <= 126 for char in token):
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp service unavailable.",
+        )
+
+    class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
 
     request = urllib.request.Request(
         url=f"{SERVICE_URL}{endpoint}",
-        headers={"Accept": "application/json"},
+        headers={
+            "Accept": "application/json",
+            "X-WhatsApp-Token": token,
+        },
         method="GET",
     )
 
     try:
-        with urllib.request.urlopen(
-            request,
-            timeout=5,
-        ) as response:
-            return json.loads(
-                response.read().decode("utf-8")
-            )
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            NoRedirectHandler(),
+        )
+        with opener.open(request, timeout=5) as response:
+            return json.loads(response.read().decode("utf-8"))
 
     except (URLError, OSError, ValueError):
         raise HTTPException(
             status_code=503,
             detail="WhatsApp service unavailable.",
         ) from None
-
 
 @router.get("/status")
 def whatsapp_status():
