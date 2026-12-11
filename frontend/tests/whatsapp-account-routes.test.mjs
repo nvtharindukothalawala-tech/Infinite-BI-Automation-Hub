@@ -1,0 +1,184 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest } from 'node:http';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const origin = 'http://127.0.0.1:3000';
+const base = '/api/whatsapp/accounts';
+const id = '01234567-89ab-4cde-8123-456789abcdef';
+const token = 'fictional-backend-token-' + 'a'.repeat(32);
+const account = { id, label: 'Fictional test account', status: 'disconnected', connected: false, authenticated: false, qrReady: false, initializing: false };
+const flags = ['WHATSAPP_GATEWAY_ENABLED', 'WHATSAPP_DEV_SEND_ENABLED', 'WHATSAPP_REPORT_SEND_ENABLED', 'WHATSAPP_DASHBOARD_TEST_SEND_ENABLED', 'INFINITE_FINANCIAL_DISTRIBUTION_ENABLED'];
+const cases = [
+  ['GET', base, undefined, { accounts: [account], activeAccountId: id }, 200],
+  ['POST', base, { label: account.label }, { account: { id, label: account.label } }, 201],
+  ['GET', `${base}/${id}/status`, undefined, { account }, 200],
+  ...['connect', 'disconnect', 'reconnect'].map(action => ['POST', `${base}/${id}/${action}`, {}, { account }, 200]),
+];
+
+async function listen(server, port) {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+      server.removeListener('error', reject);
+      resolve();
+    });
+  });
+}
+async function close(server) {
+  if (!server.listening) return;
+  server.closeAllConnections();
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+}
+async function request(method, endpoint, body, overrides = {}) {
+  const headers = { 'sec-fetch-site': 'same-origin', 'x-import-request': '1', ...(method === 'POST' ? { origin, 'content-type': 'application/json' } : {}), ...overrides };
+  if (Object.hasOwn(overrides, 'host')) {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port: 3000,
+        path: endpoint,
+        method,
+        headers,
+        timeout: 10000,
+      }, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('error', reject);
+        res.on('end', () => {
+          resolve(new Response(Buffer.concat(chunks), {
+            status: res.statusCode,
+            headers: new Headers(res.headers),
+          }));
+        });
+      });
+      req.on('error', reject);
+      req.on('timeout', () => {
+        req.destroy(new Error('HTTP request timed out'));
+      });
+      req.end(body === undefined ? undefined :
+        typeof body === 'string' ? body : JSON.stringify(body));
+    });
+  }
+  return fetch(origin + endpoint, { method, headers, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(10000) });
+}
+
+// Run only against a freshly launched local Next.js server and a mock backend.
+test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
+  assert.ok(existsSync(path.join(root, '.next', 'BUILD_ID')), 'Run npm run build first');
+  const calls = [];
+  let reply = null;
+  const backend = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    calls.push({ method: req.method, url: req.url, token: req.headers['x-api-key'], body: Buffer.concat(chunks).toString() });
+    if (req.headers['x-api-key'] !== token) { res.writeHead(401).end(); return; }
+    const entry = cases.find(([method, endpoint]) => method === req.method && endpoint === req.url);
+    if (!entry) { res.writeHead(404).end(); return; }
+    const value = reply ?? { status: entry[4], body: JSON.stringify(entry[3]) };
+    if (value.drop) { req.socket.destroy(); return; }
+    res.writeHead(value.status, { 'content-type': 'application/json', ...value.headers });
+    res.end(value.body);
+  });
+  await listen(backend, 8000);
+  t.after(() => close(backend));
+
+  let child;
+  async function stop() {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'exit');
+    child.kill();
+    await Promise.race([exited, delay(5000, undefined, { ref: false }).then(() => { throw new Error('Test frontend did not stop; inspect the owned process before continuing'); })]);
+  }
+  t.after(stop);
+  async function start(overrides = {}) {
+    const probe = createServer();
+    await listen(probe, 3000);
+    await close(probe);
+    const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', INFINITE_API_BASE_URL: 'http://127.0.0.1:8000', INFINITE_RUNTIME_PROFILE: 'local', INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true', WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: 'fictional-unused-token-' + 'b'.repeat(32), ...Object.fromEntries(flags.map(key => [key, 'false'])), ...overrides };
+    delete env.NODE_OPTIONS;
+    child = spawn(process.execPath, [path.join(root, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '--hostname', '127.0.0.1', '--port', '3000'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    let output = '';
+    let spawnError;
+    child.on('error', error => { spawnError = error; });
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output = (output + chunk.toString()).slice(-16000); });
+    for (let i = 0; i < 120; i++) {
+      if (spawnError) throw spawnError;
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('Test frontend exited before readiness');
+      if (/Ready in|Ready on|Ready\s*$/im.test(output)) return;
+      await delay(250);
+    }
+    throw new Error('Test frontend readiness not confirmed');
+  }
+  await start();
+  async function check(method, endpoint, body, status, { headers, forwarded = 0, expected } = {}) {
+    const before = calls.length;
+    const response = await request(method, endpoint, body, headers);
+    const text = await response.text();
+    assert.equal(response.status, status, text.slice(0, 200));
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.ok(!text.includes(token));
+    assert.equal(calls.length - before, forwarded);
+    if (expected !== undefined) assert.deepEqual(JSON.parse(text), expected);
+    return text;
+  }
+  for (const [method, endpoint, body, expected, status] of cases) {
+    await t.test(`allowed ${method} ${endpoint}`, async () => {
+      await check(method, endpoint, body, status, { forwarded: 1, expected });
+      const call = calls.at(-1);
+      assert.equal(call.token, token);
+      assert.equal(call.method, method);
+      assert.equal(call.url, endpoint);
+      assert.equal(call.body, body === undefined ? '' : JSON.stringify(body));
+    });
+  }
+  for (const [name, method, endpoint, body, headers, status] of [
+    ['missing request header', 'GET', base, undefined, {'x-import-request': ''}, 403],
+    ['cross-site request', 'GET', base, undefined, {'sec-fetch-site': 'cross-site'}, 403],
+    ['wrong origin', 'POST', base, {label: 'Demo'}, {origin: 'https://example.invalid'}, 403],
+    ['wrong host', 'GET', base, undefined, {host: 'localhost:3000'}, 403],
+    ['query string', 'GET', base + '?x=1', undefined, {}, 403],
+    ['invalid id', 'GET', base + '/invalid/status', undefined, {}, 400],
+    ['empty label', 'POST', base, {label: ' '}, {}, 400],
+    ['long label', 'POST', base, {label: 'a'.repeat(81)}, {}, 400],
+    ['extra field', 'POST', base, {label: 'Demo', send: true}, {}, 400],
+    ['invalid JSON', 'POST', base, '{', {}, 400],
+    ['oversized request', 'POST', base, {label: 'a'.repeat(5000)}, {}, 400],
+    ['wrong content type', 'POST', base, '{}', {'content-type': 'text/plain'}, 415],
+    ['extra action fields', 'POST', `${base}/${id}/connect`, {send: true}, {}, 400],
+    ['QR unavailable', 'GET', `${base}/${id}/qr`, undefined, {}, 404],
+    ['selection unavailable', 'POST', `${base}/${id}/select`, {}, {}, 404],
+    ['sending unavailable', 'POST', `${base}/${id}/send`, {}, {}, 404],
+  ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
+  for (const [name, value, method, endpoint, body, status] of [
+    ['malformed response', {status: 200, body: '{'}, 'GET', base, undefined, 503],
+    ['private response field', {status: 200, body: JSON.stringify({accounts: [{...account, secret: token}], activeAccountId: id})}, 'GET', base, undefined, 503],
+    ['duplicate accounts', {status: 200, body: JSON.stringify({accounts: [account, account], activeAccountId: id})}, 'GET', base, undefined, 503],
+    ['wrong identity', {status: 200, body: JSON.stringify({account: {...account, id: '11234567-89ab-4cde-8123-456789abcdef'}})}, 'GET', `${base}/${id}/status`, undefined, 503],
+    ['oversized response', {status: 200, body: ' '.repeat(1024 * 1024 + 1)}, 'GET', base, undefined, 503],
+    ['backend conflict', {status: 409, body: token}, 'POST', `${base}/${id}/connect`, {}, 409],
+    ['backend failure', {status: 500, body: token}, 'POST', base, {label: 'Demo'}, 503],
+    ['backend redirect', {status: 302, body: '', headers: {location: 'http://127.0.0.1:8000/forbidden'}}, 'POST', base, {label: 'Demo'}, 503],
+    ['uncertain mutation', {drop: true}, 'POST', base, {label: 'Demo'}, 503],
+  ]) await t.test(name, async () => {
+    reply = value;
+    try { await check(method, endpoint, body, status, {forwarded: 1}); } finally { reply = null; }
+  });
+  await stop();
+  for (const [name, overrides] of [
+    ['disabled V2 mode', {WHATSAPP_V2_ACCOUNT_MODE: 'false'}],
+    ['untrusted workstation', {INFINITE_TRUSTED_WORKSTATION_MODE: 'false'}],
+    ['delivery enabled', {WHATSAPP_GATEWAY_ENABLED: 'true'}],
+    ['isolated profile', {INFINITE_RUNTIME_PROFILE: 'isolated', INFINITE_API_BASE_URL: 'http://127.0.0.1:8001'}],
+  ]) await t.test(name, async () => {
+    await start(overrides);
+    try { await check('GET', base, undefined, 403); } finally { await stop(); }
+  });
+});
