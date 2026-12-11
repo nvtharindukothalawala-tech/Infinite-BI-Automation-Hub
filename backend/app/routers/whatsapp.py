@@ -524,3 +524,46 @@ def report_delivery(payload: ReportDeliveryRequest):
     return {"success": True, "group_id": payload.group_id,
             "batch_id": payload.batch_id, "delivery_status": status,
             "actual_sent": status in ("SENT", "ALREADY_SENT")}
+
+
+# V2 account management only. Existing delivery routes remain unchanged.
+from backend.app.services.whatsapp_accounts import account_request
+
+
+class AccountCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(min_length=1, max_length=80, strict=True)
+
+
+class AccountOperationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.get("/accounts")
+def list_whatsapp_accounts():
+    return account_request("list")
+
+
+@router.post("/accounts", status_code=201)
+def create_whatsapp_account(payload: AccountCreateRequest):
+    return account_request("create", label=payload.label)
+
+
+@router.get("/accounts/{id}/status")
+def whatsapp_account_status(id: str):
+    return account_request("status", account_id=id)
+
+
+@router.post("/accounts/{id}/connect")
+def connect_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
+    return account_request("connect", account_id=id)
+
+
+@router.post("/accounts/{id}/disconnect")
+def disconnect_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
+    return account_request("disconnect", account_id=id)
+
+
+@router.post("/accounts/{id}/reconnect")
+def reconnect_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
+    return account_request("reconnect", account_id=id)
