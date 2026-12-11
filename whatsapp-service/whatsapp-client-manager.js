@@ -2,14 +2,27 @@
     #accounts;
     #factory;
     #sessions = new Map();
+    #initializeTimeoutMs;
+    #shuttingDown = false;
 
-    constructor(accountManager, clientFactory) {
+    constructor(accountManager, clientFactory, options = {}) {
         if (typeof clientFactory !== "function") {
             throw new Error("Client factory is required.");
         }
 
+        const timeout = options.initializeTimeoutMs ?? 180000;
+
+        if (
+            !Number.isInteger(timeout) ||
+            timeout < 1 ||
+            timeout > 2147483647
+        ) {
+            throw new Error("Invalid initialization timeout.");
+        }
+
         this.#accounts = accountManager;
         this.#factory = clientFactory;
+        this.#initializeTimeoutMs = timeout;
     }
 
     getStatus(id) {
@@ -42,6 +55,10 @@
     async connect(id) {
         const account = this.#accounts.get(id);
 
+        if (this.#shuttingDown) {
+            throw new Error("Client manager is shutting down.");
+        }
+
         if (this.#sessions.has(id)) {
             throw new Error(
                 "Account already has a client session."
@@ -56,14 +73,16 @@
             authenticated: false,
             qr: null,
             initializing: true,
-            stopping: false
+            stopping: false,
+            timedOut: false
         };
 
         this.#sessions.set(id, session);
 
         const valid = () =>
             this.#sessions.get(id) === session &&
-            !session.stopping;
+            !session.stopping &&
+            !session.timedOut;
 
         const clear = status => {
             session.status = status;
@@ -75,9 +94,16 @@
             ["error", "auth_failure", "disconnected"]
                 .includes(session.status);
 
+        let timer;
+
         try {
             client.on("qr", qr => {
                 if (!valid() || terminal()) return;
+
+                if (
+                    session.authenticated ||
+                    session.status === "ready"
+                ) return;
 
                 if (
                     typeof qr !== "string" ||
@@ -120,14 +146,39 @@
                 clear("disconnected");
             });
 
-            await client.initialize();
+            const initialization = Promise.resolve()
+                .then(() => client.initialize())
+                .finally(() => {
+                    session.initializing = false;
+                });
+
+            const timeout = new Promise((resolve, reject) => {
+                timer = setTimeout(() => {
+                    session.timedOut = true;
+                    clear("error");
+
+                    reject(
+                        new Error("Client initialization timed out.")
+                    );
+                }, this.#initializeTimeoutMs);
+            });
+
+            await Promise.race([
+                initialization,
+                timeout
+            ]);
 
         } catch (error) {
             clear("error");
+
+            if (!timer) {
+                session.initializing = false;
+            }
+
             throw error;
 
         } finally {
-            session.initializing = false;
+            clearTimeout(timer);
         }
 
         return this.getStatus(id);
@@ -170,9 +221,34 @@
     }
 
     async reconnect(id) {
+        if (this.#shuttingDown) {
+            throw new Error("Client manager is shutting down.");
+        }
+
         await this.disconnect(id);
 
         return this.connect(id);
+    }
+
+    async shutdown() {
+        this.#shuttingDown = true;
+
+        const ids = Array.from(this.#sessions.keys());
+
+        const results = await Promise.allSettled(
+            ids.map(id => this.disconnect(id))
+        );
+
+        const failed = results.flatMap((result, index) =>
+            result.status === "rejected"
+                ? [ids[index]]
+                : []
+        );
+
+        return {
+            completed: failed.length === 0,
+            failedAccountIds: failed
+        };
     }
 }
 

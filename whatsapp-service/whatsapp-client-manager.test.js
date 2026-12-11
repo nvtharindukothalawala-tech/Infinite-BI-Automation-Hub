@@ -302,3 +302,193 @@ test("handles initialization failure safely", async () => {
         false
     );
 });
+
+test("rejects invalid initialization timeout", () => {
+    const registry = new AccountRegistry();
+
+    assert.throws(
+        () => new WhatsAppClientManager(
+            registry,
+            () => {},
+            { initializeTimeoutMs: 0 }
+        ),
+        /Invalid initialization timeout/
+    );
+});
+
+test("initialization timeout blocks duplicate sessions", async () => {
+    const registry = new AccountRegistry();
+    const account = registry.create("Primary");
+    const client = new FakeClient(account);
+
+    let finish;
+
+    client.initialize = () => new Promise(resolve => {
+        finish = resolve;
+    });
+
+    const manager = new WhatsAppClientManager(
+        registry,
+        () => client,
+        { initializeTimeoutMs: 20 }
+    );
+
+    await assert.rejects(
+        manager.connect(account.id),
+        /initialization timed out/
+    );
+
+    assert.equal(
+        manager.getStatus(account.id).status,
+        "error"
+    );
+
+    assert.equal(
+        manager.getStatus(account.id).initializing,
+        true
+    );
+
+    await assert.rejects(
+        manager.connect(account.id),
+        /already has a client session/
+    );
+
+    await assert.rejects(
+        manager.disconnect(account.id),
+        /operation already in progress/
+    );
+
+    client.emit("qr", "expired-qr");
+    client.emit("ready");
+
+    assert.equal(manager.getQR(account.id), null);
+    assert.equal(
+        manager.getStatus(account.id).connected,
+        false
+    );
+
+    finish();
+
+    await new Promise(resolve => setImmediate(resolve));
+
+    assert.equal(
+        manager.getStatus(account.id).initializing,
+        false
+    );
+
+    await manager.disconnect(account.id);
+
+    assert.equal(client.destroyed, true);
+});
+
+test("ignores QR events after authentication", async () => {
+    const { manager, first, clients } = setup();
+
+    await manager.connect(first.id);
+
+    const client = clients.get(first.id);
+
+    client.emit("authenticated");
+    client.emit("qr", "outdated-qr");
+
+    assert.equal(manager.getQR(first.id), null);
+
+    assert.equal(
+        manager.getStatus(first.id).authenticated,
+        true
+    );
+
+    client.emit("ready");
+    client.emit("qr", "another-outdated-qr");
+
+    assert.equal(
+        manager.getStatus(first.id).connected,
+        true
+    );
+});
+
+test("blocks overlapping initialization operations", async () => {
+    const registry = new AccountRegistry();
+    const account = registry.create("Primary");
+    const client = new FakeClient(account);
+
+    let finish;
+
+    client.initialize = () => new Promise(resolve => {
+        finish = resolve;
+    });
+
+    const manager = new WhatsAppClientManager(
+        registry,
+        () => client
+    );
+
+    const connecting = manager.connect(account.id);
+
+    await assert.rejects(
+        manager.connect(account.id),
+        /already has a client session/
+    );
+
+    await assert.rejects(
+        manager.disconnect(account.id),
+        /operation already in progress/
+    );
+
+    finish();
+
+    await connecting;
+    await manager.disconnect(account.id);
+});
+
+test("shutdown closes all initialized clients", async () => {
+    const { manager, first, second, clients } = setup();
+
+    await manager.connect(first.id);
+    await manager.connect(second.id);
+
+    const result = await manager.shutdown();
+
+    assert.equal(result.completed, true);
+    assert.deepEqual(result.failedAccountIds, []);
+
+    assert.equal(clients.get(first.id).destroyed, true);
+    assert.equal(clients.get(second.id).destroyed, true);
+});
+
+test("shutdown prevents new connections", async () => {
+    const { manager, first } = setup();
+
+    await manager.shutdown();
+
+    await assert.rejects(
+        manager.connect(first.id),
+        /manager is shutting down/
+    );
+
+    await assert.rejects(
+        manager.reconnect(first.id),
+        /manager is shutting down/
+    );
+});
+
+test("shutdown reports failed client cleanup", async () => {
+    const { manager, first, second, clients } = setup();
+
+    await manager.connect(first.id);
+    await manager.connect(second.id);
+
+    clients.get(first.id).failDestroy = true;
+
+    const result = await manager.shutdown();
+
+    assert.equal(result.completed, false);
+    assert.deepEqual(result.failedAccountIds, [first.id]);
+    assert.equal(clients.get(second.id).destroyed, true);
+
+    clients.get(first.id).failDestroy = false;
+
+    const retry = await manager.shutdown();
+
+    assert.equal(retry.completed, true);
+});
