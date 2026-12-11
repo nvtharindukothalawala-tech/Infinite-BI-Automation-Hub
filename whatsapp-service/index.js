@@ -23,6 +23,22 @@ function loadDotEnv(envPath) {
 
 loadDotEnv(path.join(__dirname, ".env"));
 
+// V2 is explicitly opt-in; the legacy service remains the default.
+const v2ModeValue = process.env.WHATSAPP_V2_ACCOUNT_MODE ?? "false";
+if (!["true", "false"].includes(v2ModeValue)) {
+    throw new Error("Invalid WHATSAPP_V2_ACCOUNT_MODE configuration.");
+}
+const v2AccountMode = v2ModeValue === "true";
+if (v2AccountMode && [
+    "WHATSAPP_GATEWAY_ENABLED",
+    "WHATSAPP_DEV_SEND_ENABLED",
+    "WHATSAPP_REPORT_SEND_ENABLED",
+    "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED",
+    "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"
+].some(key => String(process.env[key] || "").trim().toLowerCase() === "true")) {
+    throw new Error("V2 account mode requires all delivery flags to be disabled.");
+}
+
 const deliveryToken =
     String(process.env.WHATSAPP_INTERNAL_API_TOKEN || "");
 
@@ -91,10 +107,10 @@ app.use((req, res, next) => {
 });
 
 const state = {
-    mode: sendingEnabled ? "dev-test-send" : "dev-auth-only",
+    mode: v2AccountMode ? "v2-account-management" : sendingEnabled ? "dev-test-send" : "dev-auth-only",
     sendingEnabled,
     allowedTestGroupCount: allowedTestGroups.size,
-    status: "initializing",
+    status: v2AccountMode ? "account_management" : "initializing",
     loadingPercent: null,
     loadingMessage: null,
     connected: false,
@@ -110,6 +126,51 @@ const state = {
 let client = null;
 let shuttingDown = false;
 let activeDeliveries = 0;
+
+let v2ClientManager = null;
+if (v2AccountMode) {
+    const { AccountManager } = require("./account-manager");
+    const { WhatsAppClientManager } = require("./whatsapp-client-manager");
+    const { createWhatsAppClientFactory } = require("./whatsapp-client-factory");
+    const { createAccountApiAuth } = require("./account-api-auth");
+    const { createAccountApiRouter } = require("./account-api-router");
+
+    // Validate credentials before opening persistent storage or listening.
+    const authorize = createAccountApiAuth(deliveryToken);
+    const accountManager = new AccountManager(
+        path.join(__dirname, "sessions", "v2-accounts.json")
+    );
+    const factory = createWhatsAppClientFactory({
+        authDataPath: path.join(authDataPath, "v2"),
+        chromePath,
+        headless: process.env.WHATSAPP_VISIBLE_BROWSER !== "true"
+    });
+    v2ClientManager = new WhatsAppClientManager(accountManager, factory);
+    app.use("/api/whatsapp/accounts", authorize, (req, res, next) => {
+        if (shuttingDown) {
+            return res.status(503).json({ error: "Service is stopping" });
+        }
+        next();
+    }, createAccountApiRouter({
+        accountManager,
+        clientManager: v2ClientManager,
+        token: deliveryToken
+    }));
+
+    // These routes use the legacy client, never a V2 account. Block them
+    // entirely in V2 mode, even for a caller with a valid token.
+    app.use([
+        "/api/whatsapp/status",
+        "/api/whatsapp/qr",
+        "/api/whatsapp/groups",
+        "/api/whatsapp/test-send",
+        "/api/whatsapp/logout"
+    ], authorize, (req, res) => res.status(503).json({
+        success: false,
+        message: "Legacy WhatsApp operations are disabled in V2 account mode."
+    }));
+}
+
 
 process.on("unhandledRejection", (reason) => {
     const message = reason && reason.message ? reason.message : String(reason);
@@ -231,6 +292,9 @@ function initWhatsAppClient() {
 }
 
 app.get("/", (req, res) => {
+    if (v2AccountMode) {
+        return res.type("text/plain").send("Infinite BI WhatsApp Service - V2 account management (delivery disabled)");
+    }
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.send(`<!doctype html>
 <html>
@@ -570,7 +634,7 @@ const server = app.listen(PORT, HOST, () => {
     console.log(`Chrome found: ${state.chromeFound}`);
     console.log(`Allowed test groups: ${state.allowedTestGroupCount}`);
     console.log("------------------------------------");
-    initWhatsAppClient();
+    if (!v2AccountMode) initWhatsAppClient();
 });
 
 async function shutdown() {
@@ -582,6 +646,20 @@ async function shutdown() {
     state.connected = false;
     state.status = "stopping";
     console.log("\nShutting down WhatsApp service...");
+    if (v2ClientManager) {
+        // Initializing clients may not be immediately destroyable. Do not
+        // report a successful shutdown or force exit while cleanup failed.
+        for (;;) {
+            try {
+                const result = await v2ClientManager.shutdown();
+                if (result.completed) break;
+                console.warn("[WhatsApp] V2 client cleanup pending; retrying.");
+            } catch {
+                console.warn("[WhatsApp] V2 client cleanup failed; retrying.");
+            }
+            await new Promise(resolve => setTimeout(resolve, 5000));
+        }
+    }
     if (client) {
         try {
             await client.destroy();

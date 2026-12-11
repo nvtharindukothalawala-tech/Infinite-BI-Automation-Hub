@@ -1,0 +1,137 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
+const express = require("express");
+const source = fs.readFileSync(path.join(__dirname, "index.js"), "utf8");
+const TOKEN = "0123456789abcdef0123456789abcdef";
+
+async function setup(t, overrides = {}) {
+    const env = { WHATSAPP_INTERNAL_API_TOKEN: TOKEN, ...overrides };
+    const events = new Map();
+    const calls = { legacy: 0, v2: 0, shutdown: 0, exits: [] };
+    let server, ready, storagePath, factoryOptions;
+    class LegacyClient extends EventEmitter {
+        constructor() { super(); calls.legacy++; }
+        async initialize() {}
+        async destroy() {}
+    }
+    class FakeClient extends EventEmitter {
+        async initialize() {}
+        async destroy() { calls.shutdown++; }
+    }
+    const directory = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "ibv-v2-integration-"));
+    t.after(async () => {
+        if (server?.listening) {
+            server.closeAllConnections();
+            await new Promise(resolve => server.close(resolve));
+        }
+        fs.rmSync(directory, { recursive: true, force: true });
+    });
+    const localFs = { ...fs, existsSync: p => p.endsWith(".env") ? false : true };
+    function localExpress() {
+        const app = express();
+        const listen = app.listen.bind(app);
+        app.listen = (port, host, callback) => {
+            assert.equal(port, 3100);
+            assert.equal(host, "127.0.0.1");
+            server = listen(0, host, callback);
+            ready = new Promise(resolve => server.once("listening", resolve));
+            return server;
+        };
+        return app;
+    }
+    localExpress.json = express.json;
+    const modules = {
+        fs: localFs,
+        express: localExpress,
+        qrcode: {},
+        "whatsapp-web.js": { Client: LegacyClient, LocalAuth: class {}, MessageMedia: class {} },
+        "./account-manager": { AccountManager: class extends require("./account-manager").AccountManager {
+            constructor(file) { storagePath = file; super(path.join(directory, "accounts.json")); }
+        } },
+        "./whatsapp-client-factory": { createWhatsAppClientFactory: opts => {
+            factoryOptions = opts;
+            return () => { calls.v2++; return new FakeClient(); };
+        } }
+    };
+    const context = {
+        require: name => Object.hasOwn(modules, name) ? modules[name] : require(name),
+        __dirname, Buffer, setTimeout, clearTimeout, setInterval, clearInterval,
+        console: { log() {}, warn() {}, error() {} },
+        process: { env, on: (event, fn) => events.set(event, fn), exit: code => calls.exits.push(code) }
+    };
+    vm.runInNewContext(source, context, { filename: "index.js" });
+    await ready;
+    async function request(route, method = "GET", body, token = TOKEN) {
+        const headers = {};
+        if (token !== null) headers["X-WhatsApp-Token"] = token;
+        if (body !== undefined) headers["Content-Type"] = "application/json";
+        const response = await fetch(`http://127.0.0.1:${server.address().port}${route}`, {
+            method, headers, body: body === undefined ? undefined : JSON.stringify(body)
+        });
+        const text = await response.text();
+        return { status: response.status, body: response.headers.get("content-type")?.includes("json") ? JSON.parse(text) : text };
+    }
+    return { request, calls, events, storagePath, factoryOptions };
+}
+
+const base = "/api/whatsapp/accounts";
+
+test("default mode preserves legacy startup and does not mount account API", async t => {
+    const { request, calls } = await setup(t);
+    assert.equal(calls.legacy, 1);
+    assert.equal(calls.v2, 0);
+    assert.equal((await request(base)).status, 404);
+    assert.equal((await request("/health")).body.mode, "dev-auth-only");
+});
+
+test("V2 mode mounts authenticated API without starting a legacy or V2 browser", async t => {
+    const { request, calls, storagePath, factoryOptions } = await setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true" });
+    assert.equal(calls.legacy, 0);
+    assert.equal(calls.v2, 0);
+    assert.equal(storagePath, path.join(__dirname, "sessions", "v2-accounts.json"));
+    assert.equal(factoryOptions.authDataPath, path.join(__dirname, ".wwebjs_auth", "v2"));
+    assert.equal((await request(base, "GET", undefined, null)).status, 401);
+    assert.equal((await request(base)).status, 200);
+    const health = (await request("/health")).body;
+    assert.equal(health.mode, "v2-account-management");
+    assert.equal(health.sendingEnabled, false);
+});
+
+test("V2 mode blocks every legacy account and delivery route", async t => {
+    const { request, calls } = await setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true" });
+    for (const [route, method] of [["status", "GET"], ["qr", "GET"], ["groups", "GET"], ["test-send", "POST"], ["logout", "POST"]]) {
+        const url = "/api/whatsapp/" + route;
+        assert.equal((await request(url, method, undefined, null)).status, 401);
+        assert.equal((await request(url, method)).status, 503);
+    }
+    assert.equal(calls.legacy, 0);
+    assert.equal(calls.v2, 0);
+});
+
+test("V2 account operations use the mounted router and clean up on shutdown", async t => {
+    const { request, calls, events } = await setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true" });
+    const created = await request(base, "POST", { label: "Simulated" });
+    assert.equal(created.status, 201);
+    const id = created.body.account.id;
+    assert.equal((await request(`${base}/${id}/connect`, "POST")).status, 200);
+    assert.equal(calls.v2, 1);
+    await events.get("SIGTERM")();
+    assert.equal(calls.shutdown, 1);
+    // server.close callback can run after shutdown returns.
+    for (let i = 0; i < 50 && calls.exits.length === 0; i++) await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(calls.exits, [0]);
+});
+
+test("V2 startup rejects invalid mode, missing token and enabled delivery flags", async t => {
+    await assert.rejects(setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "invalid" }), /Invalid WHATSAPP_V2_ACCOUNT_MODE/);
+    await assert.rejects(setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true", WHATSAPP_INTERNAL_API_TOKEN: "" }), /secure account API token/);
+    for (const flag of ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"]) {
+        await assert.rejects(setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true", [flag]: "true" }), /delivery flags/);
+    }
+});
