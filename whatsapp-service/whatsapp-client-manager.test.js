@@ -492,3 +492,30 @@ test("shutdown reports failed client cleanup", async () => {
 
     assert.equal(retry.completed, true);
 });
+
+
+test("shutdown hides pending QR and ignores late readiness until initialization settles", async () => {
+    const registry = new AccountRegistry();
+    const account = registry.create("Pending");
+    const client = new FakeClient(account);
+    let finish;
+    client.initialize = () => new Promise(resolve => { finish = resolve; });
+    const manager = new WhatsAppClientManager(registry, () => client);
+    const connecting = manager.connect(account.id);
+    await Promise.resolve();
+    client.emit("qr", "pending-qr");
+    assert.equal(manager.getQR(account.id), "pending-qr");
+    const result = await manager.shutdown();
+    assert.equal(result.completed, false);
+    assert.deepEqual(result.failedAccountIds, [account.id]);
+    assert.equal(manager.getQR(account.id), null);
+    client.emit("ready");
+    client.emit("qr", "late-qr");
+    assert.equal(manager.getStatus(account.id).connected, false);
+    assert.equal(manager.getQR(account.id), null);
+    assert.equal(client.destroyed, false);
+    finish();
+    await connecting;
+    assert.equal((await manager.shutdown()).completed, true);
+    assert.equal(client.destroyed, true);
+});

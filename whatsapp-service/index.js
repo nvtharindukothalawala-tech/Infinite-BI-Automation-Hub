@@ -126,6 +126,10 @@ const state = {
 let client = null;
 let shuttingDown = false;
 let activeDeliveries = 0;
+let activeGroupReads = 0;
+let legacyLogoutInProgress = false;
+let legacyInitialization = null;
+let legacyInitializing = false;
 let legacyQrGeneration = 0;
 let legacyQrBlocked = false;
 
@@ -256,6 +260,7 @@ function initWhatsAppClient() {
     });
 
     client.on("authenticated", () => {
+        if (shuttingDown || legacyLogoutInProgress) return;
         state.status = "authenticated";
         state.authenticated = true;
         clearLegacyQR();
@@ -274,6 +279,7 @@ function initWhatsAppClient() {
     });
 
     client.on("ready", () => {
+        if (shuttingDown || legacyLogoutInProgress) return;
         const info = client.info || {};
         state.status = "ready";
         state.loadingPercent = 100;
@@ -300,13 +306,14 @@ function initWhatsAppClient() {
         console.warn("[WhatsApp] Client disconnected:", reason);
     });
 
-    client.initialize().catch((err) => {
+    legacyInitializing = true;
+    legacyInitialization = Promise.resolve().then(() => client.initialize()).catch((err) => {
         legacyQrBlocked = true;
         clearLegacyQR();
         state.status = "error";
         state.lastError = `Client initialization failed: ${err.message}`;
         console.error("[ERROR]", state.lastError);
-    });
+    }).finally(() => { legacyInitializing = false; });
 }
 
 app.get("/", (req, res) => {
@@ -329,7 +336,7 @@ app.get("/", (req, res) => {
 });
 
 app.get("/health", (req, res) => {
-    res.json({
+    res.status(shuttingDown ? 503 : 200).json({
         success: true,
         service: "Infinite BI WhatsApp Service",
         mode: state.mode,
@@ -407,6 +414,7 @@ app.get("/api/whatsapp/qr", authorizeDelivery, (req, res) => {
 });
 
 app.get("/api/whatsapp/groups", authorizeDelivery, async (req, res) => {
+    if (shuttingDown || legacyLogoutInProgress) return res.status(503).json({ success: false, message: "Service is unavailable." });
     if (!client || !state.connected) {
         return res.status(503).json({
             success: false,
@@ -415,6 +423,7 @@ app.get("/api/whatsapp/groups", authorizeDelivery, async (req, res) => {
         });
     }
 
+    activeGroupReads += 1;
     try {
         const search = String(req.query.search || "").trim().toLowerCase();
         const chats = await client.getChats();
@@ -444,6 +453,8 @@ app.get("/api/whatsapp/groups", authorizeDelivery, async (req, res) => {
             success: false,
             message: `Failed to fetch groups: ${err.message}`
         });
+    } finally {
+        activeGroupReads -= 1;
     }
 });
 
@@ -451,7 +462,7 @@ app.post(
     "/api/whatsapp/test-send",
     authorizeDelivery,
     async (req, res) => {
-    if (shuttingDown) return res.status(503).json({ success: false, message: "Service is stopping." });
+    if (shuttingDown || legacyLogoutInProgress) return res.status(503).json({ success: false, message: "Service is unavailable." });
     activeDeliveries += 1;
     try {
 
@@ -617,6 +628,9 @@ app.post(
 });
 
 app.post("/api/whatsapp/logout", authorizeDelivery, async (req, res) => {
+    if (shuttingDown || legacyLogoutInProgress || legacyInitializing || activeDeliveries > 0 || activeGroupReads > 0) {
+        return res.status(409).json({ success: false, message: "Client operation already in progress." });
+    }
     if (!client) {
         return res.status(400).json({
             success: false,
@@ -624,6 +638,7 @@ app.post("/api/whatsapp/logout", authorizeDelivery, async (req, res) => {
         });
     }
 
+    legacyLogoutInProgress = true;
     try {
         legacyQrBlocked = true;
         clearLegacyQR();
@@ -643,6 +658,8 @@ app.post("/api/whatsapp/logout", authorizeDelivery, async (req, res) => {
             success: false,
             message: `Logout encountered an error: ${err.message}`
         });
+    } finally {
+        legacyLogoutInProgress = false;
     }
 });
 
@@ -661,7 +678,8 @@ async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
     clearLegacyQR();
-    while (activeDeliveries > 0) {
+    state.status = "stopping";
+    while (activeDeliveries > 0 || activeGroupReads > 0 || legacyLogoutInProgress) {
         await new Promise(resolve => setTimeout(resolve, 200));
     }
     state.connected = false;
@@ -682,10 +700,16 @@ async function shutdown() {
         }
     }
     if (client) {
-        try {
-            await client.destroy();
-        } catch (err) {
-            console.error("Error destroying client:", err.message);
+        // Do not destroy Chrome while initialize() is still running.
+        await legacyInitialization;
+        for (;;) {
+            try {
+                await client.destroy();
+                break;
+            } catch {
+                console.warn("[WhatsApp] Legacy client cleanup failed; retrying.");
+                await new Promise(resolve => setTimeout(resolve, 5000));
+            }
         }
     }
     server.close(() => process.exit(0));

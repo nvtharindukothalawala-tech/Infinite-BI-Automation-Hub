@@ -10,7 +10,7 @@ const express = require("express");
 const source = fs.readFileSync(path.join(__dirname, "index.js"), "utf8");
 const TOKEN = "0123456789abcdef0123456789abcdef";
 
-async function setup(t, overrides = {}) {
+async function setup(t, overrides = {}, controls = {}) {
     const env = { WHATSAPP_INTERNAL_API_TOKEN: TOKEN, ...overrides };
     const events = new Map();
     const calls = { legacy: 0, v2: 0, shutdown: 0, exits: [] };
@@ -18,10 +18,10 @@ async function setup(t, overrides = {}) {
     const pendingQR = new Map();
     class LegacyClient extends EventEmitter {
         constructor() { super(); calls.legacy++; legacyClient = this; }
-        async getChats() { return []; }
+        async getChats() { return controls.getChats ? await controls.getChats() : []; }
         async logout() {}
-        async initialize() {}
-        async destroy() {}
+        async initialize() { if (controls.initialize) await controls.initialize(); }
+        async destroy() { if (controls.destroy) await controls.destroy(); }
     }
     class FakeClient extends EventEmitter {
         async initialize() {}
@@ -64,7 +64,7 @@ async function setup(t, overrides = {}) {
     };
     const context = {
         require: name => Object.hasOwn(modules, name) ? modules[name] : require(name),
-        __dirname, Buffer, setTimeout, clearTimeout, setInterval, clearInterval,
+        __dirname, Buffer, setTimeout: (fn, ms) => setTimeout(fn, controls.fastRetry && ms === 5000 ? 10 : ms), clearTimeout, setInterval, clearInterval,
         console: { log() {}, warn() {}, error() {} },
         process: { env, on: (event, fn) => events.set(event, fn), exit: code => calls.exits.push(code) }
     };
@@ -196,4 +196,59 @@ test("legacy logout invalidates pending QR encoding", async t => {
     const status = await request("/api/whatsapp/status");
     assert.equal(status.body.qrReady, false);
     assert.doesNotMatch((await request("/api/whatsapp/qr")).body, /base64,STALE/);
+});
+
+
+test("legacy shutdown waits for initialization and retries failed cleanup", async t => {
+    let finish, attempts = 0, releaseRetry;
+    const initialized = new Promise(resolve => { finish = resolve; });
+    const retry = new Promise(resolve => { releaseRetry = resolve; });
+    const { request, calls, events, legacyClient } = await setup(t, {}, {
+        initialize: () => initialized,
+        fastRetry: true,
+        destroy: async () => { if (++attempts === 1) throw new Error("simulated failure"); await retry; }
+    });
+    const stopping = events.get("SIGTERM")();
+    try {
+        await events.get("SIGINT")();
+        assert.equal(attempts, 0);
+        assert.equal((await request("/health")).status, 503);
+        legacyClient.emit("ready");
+        assert.equal((await request("/api/whatsapp/status")).body.connected, false);
+        assert.equal((await request("/api/whatsapp/logout", "POST")).status, 409);
+        finish();
+        for (let i = 0; i < 100 && attempts < 2; i++) await new Promise(r => setTimeout(r, 10));
+        assert.equal(attempts, 2);
+        assert.deepEqual(calls.exits, []);
+    } finally {
+        finish();
+        releaseRetry();
+        await stopping;
+    }
+    for (let i = 0; i < 100 && calls.exits.length === 0; i++) await new Promise(r => setTimeout(r, 10));
+    assert.deepEqual(calls.exits, [0]);
+});
+
+test("legacy shutdown drains an active group read and rejects overlapping logout", async t => {
+    let finish, entered, destroys = 0;
+    const reading = new Promise(resolve => { finish = resolve; });
+    const started = new Promise(resolve => { entered = resolve; });
+    const { request, events, legacyClient } = await setup(t, {}, {
+        getChats: async () => { entered(); return await reading; },
+        destroy: async () => { destroys++; }
+    });
+    legacyClient.emit("ready");
+    const pending = request("/api/whatsapp/groups");
+    await started;
+    const stopping = events.get("SIGTERM")();
+    try {
+        assert.equal((await request("/api/whatsapp/logout", "POST")).status, 409);
+        assert.equal((await request("/api/whatsapp/groups")).status, 503);
+        assert.equal(destroys, 0);
+    } finally {
+        finish([]);
+        await pending;
+        await stopping;
+    }
+    assert.equal(destroys, 1);
 });

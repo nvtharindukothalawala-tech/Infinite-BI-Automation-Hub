@@ -81,6 +81,7 @@
 
         const valid = () =>
             this.#sessions.get(id) === session &&
+            !this.#shuttingDown &&
             !session.stopping &&
             !session.timedOut;
 
@@ -232,6 +233,13 @@
 
     async shutdown() {
         this.#shuttingDown = true;
+
+        // Hide credentials immediately, including for clients still initializing.
+        for (const session of this.#sessions.values()) {
+            session.qr = null;
+            session.authenticated = false;
+            if (!session.stopping) session.status = "disconnecting";
+        }
 
         const ids = Array.from(this.#sessions.keys());
 

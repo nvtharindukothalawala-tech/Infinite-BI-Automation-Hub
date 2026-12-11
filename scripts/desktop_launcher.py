@@ -694,9 +694,11 @@ def stop_whatsapp(record):
     marker = RUNTIME / name
     marker.touch(exist_ok=True)
     try:
-        parent.wait(timeout=60)
+        exit_code = parent.wait(timeout=60)
     except psutil.TimeoutExpired:
         raise RuntimeError("WhatsApp is still stopping. Review whatsapp.log; no forced shutdown performed.") from None
+    if exit_code != 0:
+        raise RuntimeError("WhatsApp shutdown success could not be verified. Review whatsapp.log.")
     if listeners(WHATSAPP_PORT):
         raise RuntimeError("WhatsApp port is still occupied.")
     marker.unlink(missing_ok=True)
