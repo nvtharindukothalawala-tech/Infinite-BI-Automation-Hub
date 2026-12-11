@@ -1,0 +1,395 @@
+﻿"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const express = require("express");
+const { EventEmitter } = require("node:events");
+
+const { AccountManager } = require("./account-manager");
+const {
+    WhatsAppClientManager
+} = require("./whatsapp-client-manager");
+const {
+    createAccountApiRouter
+} = require("./account-api-router");
+
+const TOKEN = "0123456789abcdef0123456789abcdef";
+const BASE_PATH = "/api/whatsapp/accounts";
+
+class FakeClient extends EventEmitter {
+    async initialize() {
+        this.initialized = true;
+    }
+
+    async destroy() {
+        this.destroyed = true;
+    }
+}
+
+async function setup(t) {
+    const directory = fs.mkdtempSync(
+        path.join(os.tmpdir(), "ibv-api-")
+    );
+
+    const accountManager = new AccountManager(
+        path.join(directory, "accounts.json")
+    );
+
+    const clients = new Map();
+
+    const clientManager = new WhatsAppClientManager(
+        accountManager,
+        account => {
+            const client = new FakeClient();
+            clients.set(account.id, client);
+            return client;
+        }
+    );
+
+    const app = express();
+
+    app.disable("x-powered-by");
+    app.use(express.json({ limit: "16kb" }));
+
+    app.use(
+        BASE_PATH,
+        createAccountApiRouter({
+            accountManager,
+            clientManager,
+            token: TOKEN
+        })
+    );
+
+    const server = await new Promise(resolve => {
+        const instance = app.listen(
+            0,
+            "127.0.0.1",
+            () => resolve(instance)
+        );
+    });
+
+    t.after(async () => {
+        server.closeAllConnections();
+
+        await new Promise((resolve, reject) => {
+            server.close(error =>
+                error ? reject(error) : resolve()
+            );
+        });
+
+        fs.rmSync(directory, {
+            recursive: true,
+            force: true
+        });
+    });
+
+    const origin = `http://127.0.0.1:${server.address().port}`;
+
+    async function request(
+        method,
+        route = "",
+        body,
+        providedToken = TOKEN
+    ) {
+        const headers = {};
+
+        if (providedToken !== null) {
+            headers["X-WhatsApp-Token"] = providedToken;
+        }
+
+        if (body !== undefined) {
+            headers["Content-Type"] = "application/json";
+        }
+
+        const response = await fetch(
+            origin + BASE_PATH + route,
+            {
+                method,
+                headers,
+                body: body === undefined
+                    ? undefined
+                    : JSON.stringify(body)
+            }
+        );
+
+        return {
+            status: response.status,
+            cacheControl: response.headers.get("cache-control"),
+            body: await response.json()
+        };
+    }
+
+    return {
+        request,
+        accountManager,
+        clientManager,
+        clients
+    };
+}
+
+test("rejects unauthorized account listing", async t => {
+    const { request } = await setup(t);
+
+    const result = await request("GET", "", undefined, null);
+
+    assert.equal(result.status, 401);
+    assert.equal(result.body.error, "Unauthorized");
+});
+
+test("rejects an incorrect API token", async t => {
+    const { request } = await setup(t);
+
+    const result = await request(
+        "GET",
+        "",
+        undefined,
+        "incorrect"
+    );
+
+    assert.equal(result.status, 401);
+});
+
+test("lists registered accounts securely", async t => {
+    const { request } = await setup(t);
+
+    const result = await request("GET");
+
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.accounts, []);
+    assert.equal(result.body.activeAccountId, null);
+    assert.equal(result.cacheControl, "no-store");
+});
+
+test("creates and persists an account", async t => {
+    const { request, accountManager } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    assert.equal(created.status, 201);
+    assert.equal(created.body.account.label, "Primary");
+
+    assert.equal(
+        accountManager.list().length,
+        1
+    );
+
+    const listed = await request("GET");
+
+    assert.equal(listed.body.accounts.length, 1);
+    assert.equal(
+        listed.body.accounts[0].label,
+        "Primary"
+    );
+});
+
+test("rejects invalid account labels", async t => {
+    const { request } = await setup(t);
+
+    const result = await request(
+        "POST",
+        "",
+        { label: " " }
+    );
+
+    assert.equal(result.status, 400);
+});
+
+test("selects the active account", async t => {
+    const { request } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    const selected = await request(
+        "POST",
+        `/${id}/select`
+    );
+
+    assert.equal(selected.status, 200);
+
+    const listed = await request("GET");
+
+    assert.equal(listed.body.activeAccountId, id);
+});
+
+test("connects an account and exposes status", async t => {
+    const { request } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    const connected = await request(
+        "POST",
+        `/${id}/connect`
+    );
+
+    assert.equal(connected.status, 200);
+
+    const status = await request(
+        "GET",
+        `/${id}/status`
+    );
+
+    assert.equal(status.status, 200);
+    assert.equal(
+        status.body.account.status,
+        "initializing"
+    );
+});
+
+test("protects QR data with authentication", async t => {
+    const { request, clients } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    await request("POST", `/${id}/connect`);
+
+    clients.get(id).emit("qr", "test-qr-not-real");
+
+    const unauthorized = await request(
+        "GET",
+        `/${id}/qr`,
+        undefined,
+        null
+    );
+
+    assert.equal(unauthorized.status, 401);
+
+    const authorized = await request(
+        "GET",
+        `/${id}/qr`
+    );
+
+    assert.equal(authorized.status, 200);
+    assert.equal(authorized.body.qrAvailable, true);
+    assert.equal(authorized.body.qr, "test-qr-not-real");
+    assert.equal(authorized.cacheControl, "no-store");
+});
+
+test("keeps account QR codes independent", async t => {
+    const { request, clients } = await setup(t);
+
+    const first = (
+        await request("POST", "", { label: "First" })
+    ).body.account.id;
+
+    const second = (
+        await request("POST", "", { label: "Second" })
+    ).body.account.id;
+
+    await request("POST", `/${first}/connect`);
+    await request("POST", `/${second}/connect`);
+
+    clients.get(first).emit("qr", "first-qr");
+
+    const firstQR = await request(
+        "GET",
+        `/${first}/qr`
+    );
+
+    const secondQR = await request(
+        "GET",
+        `/${second}/qr`
+    );
+
+    assert.equal(firstQR.body.qr, "first-qr");
+    assert.equal(secondQR.body.qr, null);
+});
+
+test("rejects duplicate account connections", async t => {
+    const { request } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    await request("POST", `/${id}/connect`);
+
+    const duplicate = await request(
+        "POST",
+        `/${id}/connect`
+    );
+
+    assert.equal(duplicate.status, 409);
+    assert.equal(
+        duplicate.body.error,
+        "Account operation conflict"
+    );
+});
+
+test("disconnects and reconnects an account", async t => {
+    const { request } = await setup(t);
+
+    const created = await request(
+        "POST",
+        "",
+        { label: "Primary" }
+    );
+
+    const id = created.body.account.id;
+
+    await request("POST", `/${id}/connect`);
+
+    const disconnected = await request(
+        "POST",
+        `/${id}/disconnect`
+    );
+
+    assert.equal(disconnected.status, 200);
+    assert.equal(
+        disconnected.body.account.status,
+        "disconnected"
+    );
+
+    const reconnected = await request(
+        "POST",
+        `/${id}/reconnect`
+    );
+
+    assert.equal(reconnected.status, 200);
+});
+
+test("rejects unknown and malformed accounts", async t => {
+    const { request } = await setup(t);
+
+    const malformed = await request(
+        "GET",
+        "/invalid-id/status"
+    );
+
+    assert.equal(malformed.status, 400);
+
+    const unknown = await request(
+        "GET",
+        "/123e4567-e89b-42d3-a456-426614174000/status"
+    );
+
+    assert.equal(unknown.status, 404);
+});

@@ -1,0 +1,170 @@
+﻿"use strict";
+
+const express = require("express");
+const { createAccountApiAuth } = require("./account-api-auth");
+
+const UUID_PATTERN =
+    /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
+
+function createAccountApiRouter({
+    accountManager,
+    clientManager,
+    token
+}) {
+    if (
+        !accountManager ||
+        !clientManager
+    ) {
+        throw new Error("Account and client managers are required.");
+    }
+
+    const router = express.Router();
+
+    // Every account route, including QR, requires authorization.
+    router.use(createAccountApiAuth(token));
+
+    router.use((req, res, next) => {
+        res.setHeader("Cache-Control", "no-store");
+        next();
+    });
+
+    function publicAccount(account) {
+        return {
+            id: account.id,
+            label: account.label
+        };
+    }
+
+    function requireAccount(req, res, next) {
+        const { id } = req.params;
+
+        if (!UUID_PATTERN.test(id)) {
+            return res.status(400).json({
+                error: "Invalid account ID"
+            });
+        }
+
+        try {
+            accountManager.get(id);
+            next();
+        } catch {
+            return res.status(404).json({
+                error: "Account not found"
+            });
+        }
+    }
+
+    function handleOperation(operation) {
+        return async (req, res) => {
+            try {
+                const result = await operation(req);
+
+                return res.status(200).json(result);
+            } catch (error) {
+                if (
+                    /already has a client session|operation already in progress|shutting down/i
+                        .test(error.message)
+                ) {
+                    return res.status(409).json({
+                        error: "Account operation conflict"
+                    });
+                }
+
+                return res.status(503).json({
+                    error: "Account operation failed"
+                });
+            }
+        };
+    }
+
+    router.get("/", (req, res) => {
+        res.json({
+            accounts: clientManager.list(),
+            activeAccountId:
+                accountManager.getActive()?.id ?? null
+        });
+    });
+
+    router.post("/", (req, res) => {
+        const label = req.body?.label;
+
+        if (
+            typeof label !== "string" ||
+            !label.trim() ||
+            label.trim().length > 80
+        ) {
+            return res.status(400).json({
+                error: "Invalid account label"
+            });
+        }
+
+        try {
+            const account = accountManager.create(label);
+
+            return res.status(201).json({
+                account: publicAccount(account)
+            });
+        } catch {
+            return res.status(500).json({
+                error: "Account creation failed"
+            });
+        }
+    });
+
+    router.post("/:id/select", requireAccount, (req, res) => {
+        try {
+            const account = accountManager.select(req.params.id);
+
+            return res.json({
+                activeAccount: publicAccount(account)
+            });
+        } catch {
+            return res.status(500).json({
+                error: "Account selection failed"
+            });
+        }
+    });
+
+    router.get("/:id/status", requireAccount, (req, res) => {
+        res.json({
+            account: clientManager.getStatus(req.params.id)
+        });
+    });
+
+    router.get("/:id/qr", requireAccount, (req, res) => {
+        const qr = clientManager.getQR(req.params.id);
+
+        res.json({
+            qrAvailable: Boolean(qr),
+            qr: qr ?? null
+        });
+    });
+
+    router.post(
+        "/:id/connect",
+        requireAccount,
+        handleOperation(async req => ({
+            account: await clientManager.connect(req.params.id)
+        }))
+    );
+
+    router.post(
+        "/:id/disconnect",
+        requireAccount,
+        handleOperation(async req => ({
+            account: await clientManager.disconnect(req.params.id)
+        }))
+    );
+
+    router.post(
+        "/:id/reconnect",
+        requireAccount,
+        handleOperation(async req => ({
+            account: await clientManager.reconnect(req.params.id)
+        }))
+    );
+
+    return router;
+}
+
+module.exports = { createAccountApiRouter };
