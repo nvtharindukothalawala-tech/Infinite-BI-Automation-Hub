@@ -14,9 +14,12 @@ async function setup(t, overrides = {}) {
     const env = { WHATSAPP_INTERNAL_API_TOKEN: TOKEN, ...overrides };
     const events = new Map();
     const calls = { legacy: 0, v2: 0, shutdown: 0, exits: [] };
-    let server, ready, storagePath, factoryOptions;
+    let server, ready, storagePath, factoryOptions, legacyClient;
+    const pendingQR = new Map();
     class LegacyClient extends EventEmitter {
-        constructor() { super(); calls.legacy++; }
+        constructor() { super(); calls.legacy++; legacyClient = this; }
+        async getChats() { return []; }
+        async logout() {}
         async initialize() {}
         async destroy() {}
     }
@@ -49,7 +52,7 @@ async function setup(t, overrides = {}) {
     const modules = {
         fs: localFs,
         express: localExpress,
-        qrcode: {},
+        qrcode: { toDataURL: qr => new Promise(resolve => pendingQR.set(qr, resolve)) },
         "whatsapp-web.js": { Client: LegacyClient, LocalAuth: class {}, MessageMedia: class {} },
         "./account-manager": { AccountManager: class extends require("./account-manager").AccountManager {
             constructor(file) { storagePath = file; super(path.join(directory, "accounts.json")); }
@@ -77,7 +80,7 @@ async function setup(t, overrides = {}) {
         const text = await response.text();
         return { status: response.status, body: response.headers.get("content-type")?.includes("json") ? JSON.parse(text) : text };
     }
-    return { request, calls, events, storagePath, factoryOptions };
+    return { request, calls, events, storagePath, factoryOptions, legacyClient, pendingQR };
 }
 
 const base = "/api/whatsapp/accounts";
@@ -134,4 +137,63 @@ test("V2 startup rejects invalid mode, missing token and enabled delivery flags"
     for (const flag of ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"]) {
         await assert.rejects(setup(t, { WHATSAPP_V2_ACCOUNT_MODE: "true", [flag]: "true" }), /delivery flags/);
     }
+});
+
+test("legacy read endpoints require the internal token", async t => {
+    const { request, legacyClient } = await setup(t);
+    for (const route of ["status", "groups", "qr"]) {
+        for (const token of [null, "wrong-token"]) {
+            const result = await request("/api/whatsapp/" + route, "GET", undefined, token);
+            assert.equal(result.status, 401);
+        }
+    }
+    assert.equal((await request("/api/whatsapp/status")).status, 200);
+    assert.equal((await request("/api/whatsapp/qr")).status, 202);
+    legacyClient.emit("ready");
+    assert.equal((await request("/api/whatsapp/groups")).status, 200);
+    assert.equal((await request("/health", "GET", undefined, null)).status, 200);
+});
+
+test("legacy reads fail closed without a configured token", async t => {
+    const { request } = await setup(t, { WHATSAPP_INTERNAL_API_TOKEN: "" });
+    for (const route of ["status", "groups", "qr"]) {
+        assert.equal((await request("/api/whatsapp/" + route)).status, 401);
+    }
+});
+
+test("legacy QR encoding cannot overwrite a newer QR", async t => {
+    const { request, legacyClient, pendingQR } = await setup(t);
+    legacyClient.emit("qr", "old");
+    legacyClient.emit("qr", "new");
+    pendingQR.get("new")("data:image/png;base64,NEW");
+    pendingQR.get("old")("data:image/png;base64,OLD");
+    const result = await request("/api/whatsapp/qr");
+    assert.equal(result.status, 200);
+    assert.match(result.body, /base64,NEW/);
+    assert.doesNotMatch(result.body, /base64,OLD/);
+});
+
+test("legacy pending QR is invalidated by authentication and terminal events", async t => {
+    for (const event of ["authenticated", "ready", "auth_failure", "disconnected"]) {
+        const { request, legacyClient, pendingQR } = await setup(t);
+        legacyClient.emit("qr", "pending");
+        legacyClient.emit(event);
+        pendingQR.get("pending")("data:image/png;base64,STALE");
+        legacyClient.emit("qr", "late");
+        assert.equal(pendingQR.has("late"), false);
+        const status = await request("/api/whatsapp/status");
+        assert.equal(status.body.qrReady, false);
+        const result = await request("/api/whatsapp/qr");
+        assert.doesNotMatch(result.body, /base64,STALE/);
+    }
+});
+
+test("legacy logout invalidates pending QR encoding", async t => {
+    const { request, legacyClient, pendingQR } = await setup(t);
+    legacyClient.emit("qr", "pending");
+    assert.equal((await request("/api/whatsapp/logout", "POST")).status, 200);
+    pendingQR.get("pending")("data:image/png;base64,STALE");
+    const status = await request("/api/whatsapp/status");
+    assert.equal(status.body.qrReady, false);
+    assert.doesNotMatch((await request("/api/whatsapp/qr")).body, /base64,STALE/);
 });

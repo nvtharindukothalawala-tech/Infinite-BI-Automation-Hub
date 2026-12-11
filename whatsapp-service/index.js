@@ -126,6 +126,14 @@ const state = {
 let client = null;
 let shuttingDown = false;
 let activeDeliveries = 0;
+let legacyQrGeneration = 0;
+let legacyQrBlocked = false;
+
+function clearLegacyQR() {
+    legacyQrGeneration++;
+    state.qrReady = false;
+    state.qrDataUrl = null;
+}
 
 let v2ClientManager = null;
 if (v2AccountMode) {
@@ -175,11 +183,11 @@ if (v2AccountMode) {
 process.on("unhandledRejection", (reason) => {
     const message = reason && reason.message ? reason.message : String(reason);
     if (message.includes("EBUSY")) {
+        legacyQrBlocked = true;
         state.status = "disconnected";
         state.connected = false;
         state.authenticated = false;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.lastError = "Windows file-lock warning during session cleanup.";
         console.warn("[WhatsApp] Ignored Windows file-lock warning during logout cleanup.");
         return;
@@ -223,16 +231,26 @@ function initWhatsAppClient() {
     });
 
     client.on("qr", async (qr) => {
+        if (shuttingDown || legacyQrBlocked || state.authenticated || state.connected ||
+            typeof qr !== "string" || !qr.trim()) return;
+
+        clearLegacyQR();
+        const generation = legacyQrGeneration;
+        const current = () => generation === legacyQrGeneration &&
+            !shuttingDown && !legacyQrBlocked && !state.authenticated && !state.connected;
+
+        state.status = "qr_ready";
         try {
-            state.status = "qr_ready";
-            state.connected = false;
-            state.authenticated = false;
+            const dataUrl = await QRCode.toDataURL(qr);
+            if (!current()) return;
+            state.qrDataUrl = dataUrl;
             state.qrReady = true;
-            state.qrDataUrl = await QRCode.toDataURL(qr);
             state.lastError = null;
-            console.log("[WhatsApp] QR code generated -> Open http://127.0.0.1:3100/api/whatsapp/qr");
-        } catch (err) {
-            state.lastError = `QR encoding failed: ${err.message}`;
+            console.log("[WhatsApp] QR code generated; authenticated access required.");
+        } catch {
+            if (!current()) return;
+            clearLegacyQR();
+            state.lastError = "QR encoding failed.";
             console.error("[ERROR]", state.lastError);
         }
     });
@@ -240,18 +258,17 @@ function initWhatsAppClient() {
     client.on("authenticated", () => {
         state.status = "authenticated";
         state.authenticated = true;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.lastError = null;
         console.log("[WhatsApp] Session authenticated.");
     });
 
     client.on("auth_failure", (msg) => {
+        legacyQrBlocked = true;
         state.status = "auth_failure";
         state.connected = false;
         state.authenticated = false;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.lastError = `Authentication failure: ${msg}`;
         console.error("[ERROR]", state.lastError);
     });
@@ -263,8 +280,7 @@ function initWhatsAppClient() {
         state.loadingMessage = "Ready";
         state.connected = true;
         state.authenticated = true;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.account = {
             pushname: info.pushname || null,
             platform: info.platform || null
@@ -274,17 +290,19 @@ function initWhatsAppClient() {
     });
 
     client.on("disconnected", (reason) => {
+        legacyQrBlocked = true;
         state.status = "disconnected";
         state.connected = false;
         state.authenticated = false;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.account = null;
         state.lastError = `Disconnected: ${reason}`;
         console.warn("[WhatsApp] Client disconnected:", reason);
     });
 
     client.initialize().catch((err) => {
+        legacyQrBlocked = true;
+        clearLegacyQR();
         state.status = "error";
         state.lastError = `Client initialization failed: ${err.message}`;
         console.error("[ERROR]", state.lastError);
@@ -303,9 +321,7 @@ app.get("/", (req, res) => {
   <h2>Infinite BI WhatsApp Service</h2>
   <p><strong>Mode:</strong> ${state.mode} | <strong>Status:</strong> ${state.status} | <strong>Allowed Test Groups:</strong> ${state.allowedTestGroupCount}</p>
   <ul>
-    <li><a href="/api/whatsapp/qr">Open QR Scan Page (/api/whatsapp/qr)</a></li>
-    <li><a href="/api/whatsapp/status">View JSON Status (/api/whatsapp/status)</a></li>
-    <li><a href="/api/whatsapp/groups">List Joined Groups (/api/whatsapp/groups)</a></li>
+    <li>QR, status and group APIs require internal authorization.</li>
     <li><a href="/health">Health Check (/health)</a></li>
   </ul>
 </body>
@@ -324,7 +340,7 @@ app.get("/health", (req, res) => {
     });
 });
 
-app.get("/api/whatsapp/status", (req, res) => {
+app.get("/api/whatsapp/status", authorizeDelivery, (req, res) => {
     res.json({
         mode: state.mode,
         sendingEnabled: state.sendingEnabled,
@@ -342,7 +358,10 @@ app.get("/api/whatsapp/status", (req, res) => {
     });
 });
 
-app.get("/api/whatsapp/qr", (req, res) => {
+app.get("/api/whatsapp/qr", authorizeDelivery, (req, res) => {
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("X-Content-Type-Options", "nosniff");
     if (state.authenticated || state.connected) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res.send(`<!doctype html>
@@ -387,7 +406,7 @@ app.get("/api/whatsapp/qr", (req, res) => {
 </html>`);
 });
 
-app.get("/api/whatsapp/groups", async (req, res) => {
+app.get("/api/whatsapp/groups", authorizeDelivery, async (req, res) => {
     if (!client || !state.connected) {
         return res.status(503).json({
             success: false,
@@ -606,12 +625,13 @@ app.post("/api/whatsapp/logout", authorizeDelivery, async (req, res) => {
     }
 
     try {
+        legacyQrBlocked = true;
+        clearLegacyQR();
         await client.logout();
         state.status = "logged_out";
         state.connected = false;
         state.authenticated = false;
-        state.qrReady = false;
-        state.qrDataUrl = null;
+        clearLegacyQR();
         state.account = null;
         res.json({
             success: true,
@@ -640,6 +660,7 @@ const server = app.listen(PORT, HOST, () => {
 async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    clearLegacyQR();
     while (activeDeliveries > 0) {
         await new Promise(resolve => setTimeout(resolve, 200));
     }
