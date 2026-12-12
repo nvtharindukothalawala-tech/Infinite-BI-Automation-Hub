@@ -22,6 +22,7 @@ const qrImageSchema = z.discriminatedUnion("qrAvailable", [
   z.object({ id: identity, qrAvailable: z.literal(false), image: z.null() }).strict(),
 ]);
 type QRPanel = { id: string; image: string | null; pending: boolean; message: string };
+const selectionSchema = z.object({ activeAccount: publicAccount }).strict();
 const createSchema = z.object({ account: publicAccount }).strict();
 const statusSchema = z.object({ account: accountSchema }).strict();
 const statusDisplay: Record<z.infer<typeof accountSchema>["status"], { label: string; color: string }> = {
@@ -53,6 +54,9 @@ const requestHeaders = { "X-Import-Request": "1" };
 
 export default function WhatsAppAccountsPage() {
   const [accounts, setAccounts] = useState<z.infer<typeof accountSchema>[] | null>(null);
+  const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
+  const [selecting, setSelecting] = useState(false);
+  const [selectionReview, setSelectionReview] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
@@ -99,7 +103,7 @@ export default function WhatsAppAccountsPage() {
   }, [cancelQR]);
 
   function showQR(id: string) {
-    if (!accounts?.some(a => a.id === id) || lock.current || requestRef.current || uncertain || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") return;
+    if (!accounts?.some(a => a.id === id) || lock.current || requestRef.current || uncertain || selectionReview || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") return;
     closeQR();
     const controller = new AbortController();
     qrRequest.current = controller;
@@ -204,6 +208,7 @@ export default function WhatsAppAccountsPage() {
     setLoading(true);
     setError("");
     setAccounts(null);
+    setActiveAccountId(null);
     try {
       const response = await fetch(endpoint, {
         headers: requestHeaders, cache: "no-store", redirect: "error",
@@ -211,7 +216,10 @@ export default function WhatsAppAccountsPage() {
       });
       if (!response.ok) throw new Error(response.status === 403 ? "Account management is disabled for this runtime." : "Account list unavailable.");
       const result = listSchema.parse(await response.json());
-      if (!controller.signal.aborted && mounted.current) setAccounts(result.accounts);
+      if (!controller.signal.aborted && mounted.current) {
+        setAccounts(result.accounts);
+        setActiveAccountId(result.activeAccountId);
+      }
     } catch (failure) {
       if (!controller.signal.aborted && mounted.current) {
         setError(failure instanceof Error && failure.message === "Account management is disabled for this runtime." ? failure.message : "Account list unavailable. Refresh to try again.");
@@ -268,7 +276,7 @@ export default function WhatsAppAccountsPage() {
 
   async function runConnection(id: string, action: ConnectionAction) {
     const account = accounts?.find(item => item.id === id);
-    if (!account || lock.current || requestRef.current || loading || uncertain || operations.current.has(id) || reviewRequired.current.has(id) || statusRequests.current.has(id) || rowChecks[id]?.error || !allowedAction(account, action)) return;
+    if (!account || lock.current || requestRef.current || loading || uncertain || selectionReview || operations.current.has(id) || reviewRequired.current.has(id) || statusRequests.current.has(id) || rowChecks[id]?.error || !allowedAction(account, action)) return;
     if (qrTarget.current === id) closeQR();
     operations.current.set(id, action);
     setOperationStates(previous => ({ ...previous, [id]: { action, pending: true, review: false, message: `${actionLabels[action]} in progress…` } }));
@@ -323,8 +331,39 @@ export default function WhatsAppAccountsPage() {
     setOperationStates(previous => { const next = { ...previous }; delete next[id]; return next; });
   }
 
+  async function selectAccount(id: string) {
+    if (lock.current || requestRef.current || loading || uncertain || selectionReview || operations.current.size || reviewRequired.current.size || qrTarget.current || statusRequests.current.size || !accounts?.some(a => a.id === id) || activeAccountId === id) return;
+    lock.current = true;
+    setSelecting(true);
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(`${endpoint}/${id}/select`, {
+        method: "POST", headers: { ...requestHeaders, "Content-Type": "application/json" },
+        body: "{}", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(25000),
+      });
+      if (response.status !== 200) throw new Error("Selection unverified");
+      const result = selectionSchema.parse(await response.json());
+      if (result.activeAccount.id !== id) throw new Error("Identity mismatch");
+      if (!mounted.current) return;
+      setActiveAccountId(result.activeAccount.id);
+      setNotice("Active account selection saved.");
+    } catch {
+      if (mounted.current) {
+        setActiveAccountId(null);
+        setAccounts(null);
+        setSelectionReview(true);
+        setError("Selection outcome unverified. Refresh the account list and review the active account before retrying.");
+      }
+    } finally {
+      lock.current = false;
+      if (mounted.current) { setSelecting(false); setSaving(false); }
+    }
+  }
+
   async function register() {
-    if (lock.current || operations.current.size || loading || accounts === null || uncertain) return;
+    if (lock.current || operations.current.size || loading || accounts === null || uncertain || selectionReview) return;
     const parsed = labelSchema.safeParse(label);
     if (!parsed.success) { setError("Enter an account label of 1 to 80 characters."); return; }
     closeQR();
@@ -370,7 +409,9 @@ export default function WhatsAppAccountsPage() {
   }
 
   const operationPending = Object.values(operationStates).some(item => item.pending);
-  const blocked = loading || saving || operationPending || accounts === null || uncertain;
+  const blocked = loading || saving || operationPending || accounts === null || uncertain || selectionReview;
+  const selectionBlocked = blocked || Boolean(qrPanel) || Object.values(rowChecks).some(check => check.pending) || Object.values(operationStates).some(state => state.review);
+  const activeAccount = accounts?.find(account => account.id === activeAccountId);
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
       <header className="flex flex-wrap items-center justify-between gap-3 bg-[#102b50] px-5 py-3 text-white">
@@ -381,7 +422,7 @@ export default function WhatsAppAccountsPage() {
         <span className="rounded-md bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900">Development Only</span>
       </header>
       <main className="mx-auto max-w-[1800px] space-y-3 p-4 lg:p-5">
-        <Link href="/imports" aria-disabled={operationPending} onClick={event => { if (operations.current.size) event.preventDefault(); }} className="inline-block rounded-lg border border-blue-300 bg-white px-3 py-2 text-sm font-semibold text-blue-700 aria-disabled:opacity-50">Back to daily reporting</Link>
+        <Link href="/imports" aria-disabled={operationPending || selecting} onClick={event => { if (operations.current.size || lock.current) event.preventDefault(); }} className="inline-block rounded-lg border border-blue-300 bg-white px-3 py-2 text-sm font-semibold text-blue-700 aria-disabled:opacity-50">Back to daily reporting</Link>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-2xl font-bold">WhatsApp Account Management</h1>
@@ -393,6 +434,9 @@ export default function WhatsAppAccountsPage() {
         {notice && <p role="status" className="rounded-lg border border-blue-100 bg-white p-3 text-sm text-slate-700">{notice}</p>}
         {uncertain && accounts !== null && !loading && (
           <button type="button" onClick={() => { setUncertain(false); setLabel(""); setFormOpen(false); setNotice(""); }} className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-sm text-amber-900">I reviewed the refreshed account list</button>
+        )}
+        {selectionReview && accounts !== null && !loading && !saving && (
+          <button type="button" onClick={() => { setSelectionReview(false); setError(""); }} className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-sm text-amber-900">I reviewed the refreshed active account</button>
         )}
         {formOpen && (
           <form onSubmit={event => { event.preventDefault(); void register(); }} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
@@ -417,6 +461,12 @@ export default function WhatsAppAccountsPage() {
           ))}
         </div>
         <p className="text-xs text-slate-600">Counts reflect the last successfully retrieved states. Refresh an account to check its current status.</p>
+        <section aria-labelledby="active-account-heading" className="rounded-xl border border-blue-100 bg-white p-4">
+          <h2 id="active-account-heading" className="text-sm font-semibold text-slate-600">Currently active account</h2>
+          <p className="mt-2 font-bold">{accounts === null ? "Unavailable" : activeAccount?.label ?? "No active account"}</p>
+          {activeAccount && <p className="text-sm text-slate-600">{statusDisplay[activeAccount.status].label}</p>}
+          <p className="mt-1 text-xs text-slate-600">Selection does not connect, disconnect or authorize message delivery. Refresh to check the saved selection.</p>
+        </section>
         {qrPanel && (
           <section aria-labelledby="qr-heading" className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
             <h2 id="qr-heading" className="font-bold">WhatsApp QR — {accounts?.find(a => a.id === qrPanel.id)?.label}</h2>
@@ -442,7 +492,7 @@ export default function WhatsAppAccountsPage() {
               <tbody>
                 {accounts?.map(account => (
                   <tr key={account.id} className="border-t border-slate-200">
-                    <td className="p-3 break-words font-medium">{account.label}</td>
+                    <td className="p-3 break-words font-medium">{account.label}{activeAccountId === account.id && <span className="ml-2 rounded-full bg-blue-50 px-2 py-1 text-xs text-blue-800">Active account</span>}</td>
                     <td className="space-y-1 p-3">
                       <span className={`inline-block rounded-full px-3 py-1 text-xs font-semibold ${statusDisplay[account.status].color}`}>{statusDisplay[account.status].label}</span>
                       <p className="text-xs text-slate-600">Authenticated: {account.authenticated ? "Yes" : "No"}</p>
@@ -452,10 +502,11 @@ export default function WhatsAppAccountsPage() {
                     </td>
                     <td className="space-y-1 p-3">
                       <button type="button" aria-label={`Refresh status for ${account.label}`} disabled={loading || saving || rowChecks[account.id]?.pending} onClick={() => void refreshStatus(account.id)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700 disabled:opacity-50">{rowChecks[account.id]?.pending ? "Checking…" : "Refresh status"}</button>
-                      <button type="button" aria-label={`Show QR for ${account.label}`} disabled={loading || saving || uncertain || operationStates[account.id]?.review || Boolean(rowChecks[account.id]?.error) || operationStates[account.id]?.action === "disconnect" && operationStates[account.id]?.pending || !(account.qrReady || account.status === "initializing" || (operationStates[account.id]?.pending && operationStates[account.id]?.action !== "disconnect"))} onClick={() => void showQR(account.id)} className="rounded-lg border border-blue-300 px-3 py-2 text-sm text-blue-700 disabled:opacity-40">Show QR</button>
+                      <button type="button" aria-label={`Show QR for ${account.label}`} disabled={loading || saving || uncertain || selectionReview || operationStates[account.id]?.review || Boolean(rowChecks[account.id]?.error) || operationStates[account.id]?.action === "disconnect" && operationStates[account.id]?.pending || !(account.qrReady || account.status === "initializing" || (operationStates[account.id]?.pending && operationStates[account.id]?.action !== "disconnect"))} onClick={() => void showQR(account.id)} className="rounded-lg border border-blue-300 px-3 py-2 text-sm text-blue-700 disabled:opacity-40">Show QR</button>
+                      <button type="button" aria-label={`Set active ${account.label}`} disabled={selectionBlocked || activeAccountId === account.id} onClick={() => void selectAccount(account.id)} className="rounded-lg border border-blue-300 px-3 py-2 text-sm text-blue-700 disabled:opacity-40">{activeAccountId === account.id ? "Active" : selecting ? "Selecting…" : "Set active"}</button>
                       <div className="flex flex-wrap gap-2">
                         {(["connect", "disconnect", "reconnect"] as const).map(action => (
-                          <button key={action} type="button" aria-label={`${actionLabels[action]} ${account.label}`} disabled={loading || saving || uncertain || operationStates[account.id]?.pending || operationStates[account.id]?.review || rowChecks[account.id]?.pending || Boolean(rowChecks[account.id]?.error) || !allowedAction(account, action)} onClick={() => void runConnection(account.id, action)} className={`rounded-lg px-3 py-2 text-sm font-semibold text-white disabled:opacity-40 ${action === "disconnect" ? "bg-red-700" : "bg-blue-600"}`}>{actionLabels[action]}</button>
+                          <button key={action} type="button" aria-label={`${actionLabels[action]} ${account.label}`} disabled={loading || saving || uncertain || selectionReview || operationStates[account.id]?.pending || operationStates[account.id]?.review || rowChecks[account.id]?.pending || Boolean(rowChecks[account.id]?.error) || !allowedAction(account, action)} onClick={() => void runConnection(account.id, action)} className={`rounded-lg px-3 py-2 text-sm font-semibold text-white disabled:opacity-40 ${action === "disconnect" ? "bg-red-700" : "bg-blue-600"}`}>{actionLabels[action]}</button>
                         ))}
                       </div>
                       {operationStates[account.id] && <p role={operationStates[account.id].review ? "alert" : "status"} className="text-xs text-slate-700">{operationStates[account.id].message}</p>}
