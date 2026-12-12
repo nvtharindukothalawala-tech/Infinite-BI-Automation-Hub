@@ -422,6 +422,9 @@ test("rejects unauthorized access to every account endpoint", async t => {
         ["GET", `/${first}/status`, undefined],
         ["GET", `/${first}/qr`, undefined],
         ["GET", `/${first}/qr-image`, undefined],
+        ["GET", `/${first}/groups`, undefined],
+        ["POST", `/${first}/groups/approve`, { groupId: "123@g.us" }],
+        ["POST", `/${first}/groups/revoke`, { groupId: "123@g.us" }],
         ["POST", `/${second}/connect`, undefined],
         ["POST", `/${first}/disconnect`, undefined],
         ["POST", `/${first}/reconnect`, undefined]
@@ -661,4 +664,95 @@ test("QR render failure does not expose authentication data", async t => {
     const result = await request("GET", `/${id}/qr-image`);
     assert.equal(result.status, 503);
     assert.deepEqual(result.body, { error: "QR image unavailable" });
+});
+
+async function groupFixture(t) {
+    const fixture = await setup(t);
+    const { request, clients } = fixture;
+    const a = (await request("POST", "", { label: "A" })).body.account.id;
+    const b = (await request("POST", "", { label: "B" })).body.account.id;
+    for (const id of [a, b]) {
+        await request("POST", `/${id}/connect`);
+        clients.get(id).emit("ready");
+    }
+    clients.get(a).getChats = async () => [{ isGroup: true, id: { _serialized: "123@g.us" }, name: "Sales", participants: ["private"] }];
+    clients.get(b).getChats = async () => [{ isGroup: true, id: { _serialized: "456@g.us" }, name: "Other" }];
+    return { ...fixture, a, b };
+}
+
+test("group endpoints isolate accounts, verify membership and expose only public group data", async t => {
+    const { request, accountManager, a, b } = await groupFixture(t);
+    const body = { groupId: "123@g.us" };
+    assert.equal((await request("POST", `/${b}/groups/approve`, body)).status, 403);
+    for (let i = 0; i < 2; i++) {
+        const result = await request("POST", `/${a}/groups/approve`, body);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body, { id: a, groupId: body.groupId, approved: true });
+    }
+    const result = await request("GET", `/${a}/groups`);
+    assert.equal(result.status, 200);
+    assert.equal(result.cacheControl, "no-store");
+    assert.deepEqual(result.body, { id: a, groups: [{ id: body.groupId, name: "Sales", approved: true }], approvedGroupIds: [body.groupId] });
+    assert.deepEqual(accountManager.get(b).approvedGroups, []);
+    assert.deepEqual((await request("GET", `/${b}/groups`)).body.groups, [{ id: "456@g.us", name: "Other", approved: false }]);
+});
+
+test("revocation works for missing groups and disconnected accounts", async t => {
+    const { request, clients, accountManager, a } = await groupFixture(t);
+    const body = { groupId: "123@g.us" };
+    assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 200);
+    clients.get(a).getChats = async () => [];
+    assert.deepEqual((await request("GET", `/${a}/groups`)).body, { id: a, groups: [], approvedGroupIds: [body.groupId] });
+    assert.equal((await request("POST", `/${a}/disconnect`)).status, 200);
+    assert.equal((await request("GET", `/${a}/groups`)).status, 503);
+    assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 503);
+    for (let i = 0; i < 2; i++) {
+        const result = await request("POST", `/${a}/groups/revoke`, body);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body, { id: a, groupId: body.groupId, approved: false });
+    }
+    assert.deepEqual(accountManager.get(a).approvedGroups, []);
+});
+
+test("group endpoints reject malformed account and group requests", async t => {
+    const { request, a, accountManager } = await groupFixture(t);
+    for (const action of ["approve", "revoke"]) {
+        for (const body of [{}, { groupId: "123@c.us" }, { groupId: "123@g.us\n" }, { groupId: "123@g.us", approved: true }, []]) {
+            assert.equal((await request("POST", `/${a}/groups/${action}`, body)).status, 400);
+        }
+        assert.equal((await request("POST", `/invalid/groups/${action}`, { groupId: "123@g.us" })).status, 400);
+        assert.equal((await request("POST", `/01234567-89ab-4cde-8123-456789abcdef/groups/${action}`, { groupId: "123@g.us" })).status, 404);
+    }
+    assert.deepEqual(accountManager.get(a).approvedGroups, []);
+});
+
+test("pending group approval blocks overlapping same-account permission mutations", async t => {
+    const { request, clients, a, b } = await groupFixture(t);
+    let release, started;
+    const reading = new Promise(resolve => { started = resolve; });
+    clients.get(a).getChats = () => new Promise(resolve => { release = resolve; started(); });
+    const body = { groupId: "123@g.us" };
+    const pending = request("POST", `/${a}/groups/approve`, body);
+    await reading;
+    try {
+        assert.equal((await request("POST", `/${a}/groups/revoke`, body)).status, 409);
+        assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 409);
+        assert.equal((await request("POST", `/${b}/groups/approve`, { groupId: "456@g.us" })).status, 200);
+    } finally {
+        release([{ isGroup: true, id: { _serialized: body.groupId }, name: "Sales" }]);
+    }
+    assert.equal((await pending).status, 200);
+});
+
+test("failed or stale membership reads do not approve groups or expose errors", async t => {
+    const { request, clients, accountManager, a } = await groupFixture(t);
+    const body = { groupId: "123@g.us" };
+    clients.get(a).getChats = async () => { throw new Error("private browser detail"); };
+    assert.deepEqual((await request("POST", `/${a}/groups/approve`, body)).body, { error: "Group permission outcome unverified" });
+    clients.get(a).getChats = async () => {
+        clients.get(a).emit("disconnected", "private reason");
+        return [{ isGroup: true, id: { _serialized: body.groupId }, name: "Sales" }];
+    };
+    assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 503);
+    assert.deepEqual(accountManager.get(a).approvedGroups, []);
 });

@@ -4,6 +4,8 @@ const express = require("express");
 const QRCode = require("qrcode");
 const { createAccountApiAuth } = require("./account-api-auth");
 
+const { validGroupId } = require("./account-registry");
+
 const UUID_PATTERN =
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
@@ -166,6 +168,64 @@ function createAccountApiRouter({
             return res.status(503).json({ error: "QR image unavailable" });
         }
     });
+
+    // Serialize permission mutations per account, including approval membership reads.
+    const permissionOperations = new Set();
+    function groupPayload(req, res, next) {
+        const body = req.body;
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            Object.keys(body).length !== 1 || !validGroupId(body.groupId)) {
+            return res.status(400).json({ error: "Invalid group request" });
+        }
+        next();
+    }
+
+    router.get("/:id/groups", requireAccount, async (req, res) => {
+        const { id } = req.params;
+        try {
+            const groups = await clientManager.listGroups(id);
+            const approvedGroupIds = accountManager.get(id).approvedGroups;
+            const approved = new Set(approvedGroupIds);
+            return res.json({ id, groups: groups.map(group => ({
+                id: group.id, name: group.name, approved: approved.has(group.id)
+            })), approvedGroupIds });
+        } catch {
+            return res.status(503).json({ error: "Account groups unavailable" });
+        }
+    });
+
+    function changeGroupApproval(approved) {
+        return async (req, res) => {
+            const { id } = req.params;
+            const { groupId } = req.body;
+            if (permissionOperations.has(id)) {
+                return res.status(409).json({ error: "Account operation conflict" });
+            }
+            permissionOperations.add(id);
+            try {
+                if (approved) {
+                    const groups = await clientManager.listGroups(id);
+                    if (!groups.some(group => group.id === groupId)) {
+                        return res.status(403).json({ error: "Group membership not verified" });
+                    }
+                    // No asynchronous work between verified membership and persistence.
+                    const status = clientManager.getStatus(id);
+                    if (!status.connected || !status.authenticated || status.initializing) {
+                        return res.status(503).json({ error: "Account groups unavailable" });
+                    }
+                }
+                const account = accountManager.setGroupApproval(id, groupId, approved);
+                return res.json({ id, groupId, approved: account.approvedGroups.includes(groupId) });
+            } catch {
+                return res.status(503).json({ error: "Group permission outcome unverified" });
+            } finally {
+                permissionOperations.delete(id);
+            }
+        };
+    }
+
+    router.post("/:id/groups/approve", requireAccount, groupPayload, changeGroupApproval(true));
+    router.post("/:id/groups/revoke", requireAccount, groupPayload, changeGroupApproval(false));
 
     router.post(
         "/:id/connect",
