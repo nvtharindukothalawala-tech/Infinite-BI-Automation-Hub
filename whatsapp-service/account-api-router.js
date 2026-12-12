@@ -1,6 +1,7 @@
 ﻿"use strict";
 
 const express = require("express");
+const QRCode = require("qrcode");
 const { createAccountApiAuth } = require("./account-api-auth");
 
 const UUID_PATTERN =
@@ -9,7 +10,10 @@ const UUID_PATTERN =
 function createAccountApiRouter({
     accountManager,
     clientManager,
-    token
+    token,
+    renderQR = value => QRCode.toDataURL(value, {
+        errorCorrectionLevel: "M", margin: 4, scale: 4, type: "image/png"
+    })
 }) {
     if (
         !accountManager ||
@@ -138,6 +142,29 @@ function createAccountApiRouter({
             qrAvailable: Boolean(qr),
             qr: qr ?? null
         });
+    });
+
+    // Separate image contract preserves the existing internal raw QR endpoint.
+    router.get("/:id/qr-image", requireAccount, async (req, res) => {
+        const id = req.params.id;
+        const unavailable = () => res.json({ id, qrAvailable: false, image: null });
+        try {
+            const snapshot = clientManager.getQRSnapshot(id);
+            if (!snapshot) return unavailable();
+            if (!/^[\x21-\x7e]{1,4096}$/.test(snapshot.value)) {
+                throw new Error("Invalid QR value");
+            }
+            const image = await renderQR(snapshot.value);
+            // Reject rotation, authentication, replacement and shutdown during encoding.
+            if (!clientManager.isCurrentQR(id, snapshot)) return unavailable();
+            if (typeof image !== "string" || image.length > 262144 ||
+                !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(image)) {
+                throw new Error("Invalid QR image");
+            }
+            return res.json({ id, qrAvailable: true, image });
+        } catch {
+            return res.status(503).json({ error: "QR image unavailable" });
+        }
     });
 
     router.post(

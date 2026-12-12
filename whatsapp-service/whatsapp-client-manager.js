@@ -52,6 +52,20 @@
         return this.#sessions.get(id)?.qr ?? null;
     }
 
+    getQRSnapshot(id) {
+        this.#accounts.get(id);
+        const session = this.#sessions.get(id);
+        if (this.#shuttingDown || !session || session.stopping || session.timedOut ||
+            session.authenticated || session.status !== "qr_ready" || !session.qr) return null;
+        return { value: session.qr, revision: session.qrRevision };
+    }
+
+    isCurrentQR(id, snapshot) {
+        const current = this.getQRSnapshot(id);
+        return Boolean(current && current.revision === snapshot.revision &&
+            current.value === snapshot.value);
+    }
+
     async connect(id) {
         const account = this.#accounts.get(id);
 
@@ -72,6 +86,7 @@
             status: "initializing",
             authenticated: false,
             qr: null,
+            qrRevision: null,
             initializing: true,
             stopping: false,
             timedOut: false
@@ -114,6 +129,7 @@
                 session.status = "qr_ready";
                 session.authenticated = false;
                 session.qr = qr;
+                session.qrRevision = Symbol("qr revision");
             });
 
             client.on("authenticated", () => {

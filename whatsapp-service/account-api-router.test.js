@@ -29,7 +29,7 @@ class FakeClient extends EventEmitter {
     }
 }
 
-async function setup(t) {
+async function setup(t, renderQR) {
     const directory = fs.mkdtempSync(
         path.join(os.tmpdir(), "ibv-api-")
     );
@@ -59,7 +59,8 @@ async function setup(t) {
         createAccountApiRouter({
             accountManager,
             clientManager,
-            token: TOKEN
+            token: TOKEN,
+            renderQR
         })
     );
 
@@ -420,6 +421,7 @@ test("rejects unauthorized access to every account endpoint", async t => {
         ["POST", `/${second}/select`, undefined],
         ["GET", `/${first}/status`, undefined],
         ["GET", `/${first}/qr`, undefined],
+        ["GET", `/${first}/qr-image`, undefined],
         ["POST", `/${second}/connect`, undefined],
         ["POST", `/${first}/disconnect`, undefined],
         ["POST", `/${first}/reconnect`, undefined]
@@ -590,4 +592,73 @@ test("prevents stale QR exposure across authentication and reconnect", async t =
 
     assert.equal(fresh.body.qrAvailable, true);
     assert.equal(fresh.body.qr, "new-client-qr");
+});
+
+
+test("renders protected account-specific PNG QR images", async t => {
+    const { request, clients } = await setup(t);
+    const first = (await request("POST", "", { label: "First" })).body.account.id;
+    const second = (await request("POST", "", { label: "Second" })).body.account.id;
+    await request("POST", `/${first}/connect`);
+    await request("POST", `/${second}/connect`);
+    assert.deepEqual((await request("GET", `/${first}/qr-image`)).body,
+        { id: first, qrAvailable: false, image: null });
+    clients.get(first).emit("qr", "fictional-first-qr");
+    clients.get(second).emit("qr", "fictional-second-qr");
+    const a = await request("GET", `/${first}/qr-image`);
+    const b = await request("GET", `/${second}/qr-image`);
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+    assert.equal(a.cacheControl, "no-store");
+    assert.equal(a.body.id, first);
+    assert.equal(b.body.id, second);
+    assert.equal(a.body.qrAvailable, true);
+    assert.match(a.body.image, /^data:image\/png;base64,iVBORw0KGgo/);
+    assert.notEqual(a.body.image, b.body.image);
+    assert.deepEqual(Object.keys(a.body).sort(), ["id", "image", "qrAvailable"]);
+    clients.get(first).emit("authenticated");
+    assert.deepEqual((await request("GET", `/${first}/qr-image`)).body,
+        { id: first, qrAvailable: false, image: null });
+});
+
+for (const change of ["rotation", "same value rotation", "authentication", "reconnect", "shutdown"]) {
+    test(`discards image when QR changes during rendering: ${change}`, async t => {
+        let release, started;
+        const rendering = new Promise(resolve => { started = resolve; });
+        const { request, clients, clientManager } = await setup(t, () => {
+            started();
+            return new Promise(resolve => { release = resolve; });
+        });
+        const id = (await request("POST", "", { label: "Primary" })).body.account.id;
+        await request("POST", `/${id}/connect`);
+        const client = clients.get(id);
+        client.emit("qr", "fictional-original");
+        const pending = request("GET", `/${id}/qr-image`);
+        await rendering;
+        try {
+            if (change === "rotation") client.emit("qr", "fictional-new");
+            if (change === "same value rotation") client.emit("qr", "fictional-original");
+            if (change === "authentication") client.emit("authenticated");
+            if (change === "reconnect") {
+                await clientManager.reconnect(id);
+                clients.get(id).emit("qr", "fictional-original");
+            }
+            if (change === "shutdown") await clientManager.shutdown();
+        } finally {
+            release("data:image/png;base64,iVBORw0KGgo=");
+        }
+        const result = await pending;
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.body, { id, qrAvailable: false, image: null });
+    });
+}
+
+test("QR render failure does not expose authentication data", async t => {
+    const { request, clients } = await setup(t, async () => { throw new Error("fictional-secret"); });
+    const id = (await request("POST", "", { label: "Primary" })).body.account.id;
+    await request("POST", `/${id}/connect`);
+    clients.get(id).emit("qr", "fictional-secret");
+    const result = await request("GET", `/${id}/qr-image`);
+    assert.equal(result.status, 503);
+    assert.deepEqual(result.body, { error: "QR image unavailable" });
 });
