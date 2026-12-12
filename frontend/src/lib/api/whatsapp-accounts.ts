@@ -18,12 +18,16 @@ const listSchema = z.object({ accounts: z.array(account), activeAccountId: ident
 });
 const createSchema = z.object({ account: publicAccount }).strict();
 const statusSchema = z.object({ account }).strict();
+const qrSchema = z.discriminatedUnion("qrAvailable", [
+  z.object({ qrAvailable: z.literal(true), qr: z.string().min(1).max(4096).regex(/^[\x21-\x7e]+$/).refine(value => !/[^\x21-\x7e]/.test(value)) }).strict(),
+  z.object({ qrAvailable: z.literal(false), qr: z.null() }).strict(),
+]);
 const createInput = z.object({ label }).strict();
 const emptyInput = z.object({}).strict();
 const deliveryFlags = ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"];
 
-export type AccountOperation = "list" | "create" | "status" | "connect" | "disconnect" | "reconnect";
-const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, connect: 210000, disconnect: 75000, reconnect: 270000 };
+export type AccountOperation = "list" | "create" | "status" | "qr" | "connect" | "disconnect" | "reconnect";
+const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, connect: 210000, disconnect: 75000, reconnect: 270000 };
 
 function fail(error: string, status: number) {
   return NextResponse.json({ error }, { status, headers });
@@ -52,7 +56,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, limit: numbe
 }
 
 export async function handleAccountRequest(request: NextRequest, operation: AccountOperation, id?: string) {
-  const post = operation !== "list" && operation !== "status";
+  const post = operation !== "list" && operation !== "status" && operation !== "qr";
   const uncertain = "Account operation outcome unverified. Refresh account status before retrying.";
   try {
     const local = getLocalRuntime();
@@ -100,6 +104,7 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
     const data: unknown = JSON.parse(await readBounded(response.body, 1024 * 1024));
     if (operation === "list") return NextResponse.json(listSchema.parse(data), { headers });
     if (operation === "create") return NextResponse.json(createSchema.parse(data), { status: 201, headers });
+    if (operation === "qr") return NextResponse.json(qrSchema.parse(data), { headers });
     const result = statusSchema.parse(data);
     if (result.account.id !== id) throw new Error("Account identity mismatch");
     return NextResponse.json(result, { headers });

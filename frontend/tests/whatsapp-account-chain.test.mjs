@@ -103,6 +103,7 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
       return send(201, { account: { id, label, private: internal } });
     }
     if (registered && req.method === 'GET' && req.url === `${base}/${id}/status`) return send(200, { account: account() });
+    if (registered && req.method === 'GET' && req.url === `${base}/${id}/qr`) return send(200, { qrAvailable: false, qr: null });
     if (registered && req.method === 'POST') {
       for (const action of ['connect', 'disconnect', 'reconnect']) {
         if (req.url === `${base}/${id}/${action}`) {
@@ -156,7 +157,16 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   }
   await t.test('untrusted frontend request', () => check('GET', base, undefined, 403, 0, undefined, { 'x-import-request': '' }));
   await t.test('invalid account ID', () => check('GET', base + '/invalid/status', undefined, 400, 0));
-  await t.test('QR unavailable', () => check('GET', `${base}/${id}/qr`, undefined, 404, 0));
+  await t.test('QR not available', () => check('GET', `${base}/${id}/qr`, undefined, 200, 1, { qrAvailable: false, qr: null }));
+  await t.test('QR available through protected chain', async () => {
+    reply = {status: 200, body: {qrAvailable: true, qr: 'fictional,qr,value'}};
+    try { await check('GET', `${base}/${id}/qr`, undefined, 200, 1, reply.body); } finally { reply = null; }
+  });
+  await t.test('QR rejects malformed upstream response', async () => {
+    reply = {status: 200, body: {qrAvailable: true, qr: null}};
+    try { await check('GET', `${base}/${id}/qr`, undefined, 503, 1, {error: 'Account service unavailable.'}); } finally { reply = null; }
+  });
+  await t.test('QR rejects cross-site request', () => check('GET', `${base}/${id}/qr`, undefined, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
   await t.test('selection unavailable', () => check('POST', `${base}/${id}/select`, {}, 404, 0));
   await t.test('sending unavailable', () => check('POST', `${base}/${id}/send`, {}, 404, 0));
   await t.test('duplicate registration conflict', () => check('POST', base, { label }, 409, 1));

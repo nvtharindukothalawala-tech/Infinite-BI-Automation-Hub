@@ -20,6 +20,7 @@ const cases = [
   ['GET', base, undefined, { accounts: [account], activeAccountId: id }, 200],
   ['POST', base, { label: account.label }, { account: { id, label: account.label } }, 201],
   ['GET', `${base}/${id}/status`, undefined, { account }, 200],
+  ['GET', `${base}/${id}/qr`, undefined, { qrAvailable: true, qr: 'fictional,qr,value' }, 200],
   ...['connect', 'disconnect', 'reconnect'].map(action => ['POST', `${base}/${id}/${action}`, {}, { account }, 200]),
 ];
 
@@ -153,7 +154,11 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['oversized request', 'POST', base, {label: 'a'.repeat(5000)}, {}, 400],
     ['wrong content type', 'POST', base, '{}', {'content-type': 'text/plain'}, 415],
     ['extra action fields', 'POST', `${base}/${id}/connect`, {send: true}, {}, 400],
-    ['QR unavailable', 'GET', `${base}/${id}/qr`, undefined, {}, 404],
+    ['QR requires same-origin request', 'GET', `${base}/${id}/qr`, undefined, {'sec-fetch-site': 'cross-site'}, 403],
+    ['QR requires request header', 'GET', `${base}/${id}/qr`, undefined, {'x-import-request': ''}, 403],
+    ['QR rejects query string', 'GET', `${base}/${id}/qr?x=1`, undefined, {}, 403],
+    ['QR rejects invalid ID', 'GET', `${base}/invalid/qr`, undefined, {}, 400],
+    ['QR rejects POST', 'POST', `${base}/${id}/qr`, {}, {}, 404],
     ['selection unavailable', 'POST', `${base}/${id}/select`, {}, {}, 404],
     ['sending unavailable', 'POST', `${base}/${id}/send`, {}, {}, 404],
   ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
@@ -171,6 +176,22 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     reply = value;
     try { await check(method, endpoint, body, status, {forwarded: 1}); } finally { reply = null; }
   });
+  await t.test('QR not available', async () => {
+    reply = {status: 200, body: JSON.stringify({qrAvailable: false, qr: null})};
+    try { await check('GET', `${base}/${id}/qr`, undefined, 200, {forwarded: 1, expected: {qrAvailable: false, qr: null}}); } finally { reply = null; }
+  });
+  for (const [name, payload] of [
+    ['QR extra field', {qrAvailable: true, qr: 'fictional', extra: token}],
+    ['QR inconsistent availability', {qrAvailable: false, qr: 'fictional'}],
+    ['QR missing value', {qrAvailable: true, qr: null}],
+    ['QR invalid flag', {qrAvailable: 'true', qr: 'fictional'}],
+    ['QR empty value', {qrAvailable: true, qr: ''}],
+    ['QR control characters', {qrAvailable: true, qr: 'fictional\n'}],
+    ['QR oversized value', {qrAvailable: true, qr: 'a'.repeat(4097)}],
+  ]) await t.test(name, async () => {
+    reply = {status: 200, body: JSON.stringify(payload)};
+    try { await check('GET', `${base}/${id}/qr`, undefined, 503, {forwarded: 1, expected: {error: 'Account service unavailable.'}}); } finally { reply = null; }
+  });
   await stop();
   for (const [name, overrides] of [
     ['disabled V2 mode', {WHATSAPP_V2_ACCOUNT_MODE: 'false'}],
@@ -179,6 +200,6 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['isolated profile', {INFINITE_RUNTIME_PROFILE: 'isolated', INFINITE_API_BASE_URL: 'http://127.0.0.1:8001'}],
   ]) await t.test(name, async () => {
     await start(overrides);
-    try { await check('GET', base, undefined, 403); } finally { await stop(); }
+    try { await check('GET', base, undefined, 403); await check('GET', `${base}/${id}/qr`, undefined, 403); } finally { await stop(); }
   });
 });
