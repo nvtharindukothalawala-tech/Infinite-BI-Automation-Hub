@@ -75,3 +75,15 @@ test("starts with no active account", () => {
     assert.equal(registry.getActive(), null);
     assert.deepEqual(registry.list(), []);
 });
+
+test("group approval is bounded and returned records are independent", () => {
+    const registry = new AccountRegistry();
+    const a = registry.create("A");
+    for (let i = 0; i < 1000; i++) registry.setGroupApproval(a.id, `${i}@g.us`, true);
+    assert.throws(() => registry.setGroupApproval(a.id, "1000@g.us", true), /limit/);
+    const returned = registry.setGroupApproval(a.id, "0@g.us", true);
+    returned.approvedGroups.length = 0;
+    assert.equal(registry.get(a.id).approvedGroups.length, 1000);
+    registry.setGroupApproval(a.id, "0@g.us", false);
+    assert.equal(registry.get(a.id).approvedGroups.length, 999);
+});

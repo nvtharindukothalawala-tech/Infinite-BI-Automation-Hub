@@ -186,3 +186,57 @@ test("returned account data cannot change saved records", t => {
         false
     );
 });
+
+test("group approvals persist independently across restart and selection", t => {
+    const { manager, filePath } = setup(t);
+    const a = manager.create("A"), b = manager.create("B");
+    manager.setGroupApproval(a.id, "123@g.us", true);
+    manager.setGroupApproval(a.id, "123@g.us", true);
+    manager.setGroupApproval(b.id, "456-789@g.us", true);
+    manager.select(b.id);
+    manager.create("C");
+    const restored = new AccountManager(filePath);
+    assert.deepEqual(restored.get(a.id).approvedGroups, ["123@g.us"]);
+    assert.deepEqual(restored.get(b.id).approvedGroups, ["456-789@g.us"]);
+    assert.equal(restored.getActive().id, b.id);
+    restored.setGroupApproval(a.id, "123@g.us", false);
+    restored.setGroupApproval(a.id, "123@g.us", false);
+    const final = new AccountManager(filePath);
+    assert.deepEqual(final.get(a.id).approvedGroups, []);
+    assert.deepEqual(final.get(b.id).approvedGroups, ["456-789@g.us"]);
+});
+
+test("invalid approval mutations preserve disk and memory", t => {
+    const { manager, filePath } = setup(t);
+    const a = manager.create("A");
+    manager.setGroupApproval(a.id, "123@g.us", true);
+    const before = fs.readFileSync(filePath, "utf8");
+    for (const [id, group, approved] of [[a.id, "123@c.us", true], [a.id, "123@g.us\n", true], [a.id, "123@g.us", "false"], ["unknown", "123@g.us", true]]) {
+        assert.throws(() => manager.setGroupApproval(id, group, approved));
+    }
+    assert.equal(fs.readFileSync(filePath, "utf8"), before);
+    assert.deepEqual(manager.get(a.id).approvedGroups, ["123@g.us"]);
+});
+
+test("failed permission save preserves previous memory permissions", t => {
+    const { manager, filePath } = setup(t);
+    const a = manager.create("A");
+    manager.setGroupApproval(a.id, "123@g.us", true);
+    fs.rmSync(filePath);
+    fs.mkdirSync(filePath);
+    assert.throws(() => manager.setGroupApproval(a.id, "123@g.us", false));
+    assert.throws(() => manager.setGroupApproval(a.id, "456@g.us", true));
+    assert.deepEqual(manager.get(a.id).approvedGroups, ["123@g.us"]);
+});
+
+test("legacy records default to no approved groups and migrate on save", t => {
+    const { manager, filePath } = setup(t);
+    const a = manager.create("A");
+    const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    delete data.accounts[0].approvedGroups;
+    fs.writeFileSync(filePath, JSON.stringify(data));
+    const restored = new AccountManager(filePath);
+    assert.deepEqual(restored.get(a.id).approvedGroups, []);
+    restored.setGroupApproval(a.id, "123@g.us", true);
+    assert.deepEqual(new AccountManager(filePath).get(a.id).approvedGroups, ["123@g.us"]);
+});

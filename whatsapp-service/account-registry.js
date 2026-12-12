@@ -1,5 +1,12 @@
 ﻿const crypto = require("node:crypto");
 
+function validGroupId(id) {
+    return typeof id === "string" && id.length <= 100 &&
+        /^[0-9]+(?:-[0-9]+)?@g\.us$/.test(id) && !/\s/.test(id);
+}
+
+const MAX_APPROVED_GROUPS = 1000;
+
 class AccountRegistry {
     constructor() {
         this.accounts = new Map();
@@ -59,6 +66,20 @@ class AccountRegistry {
         return account;
     }
 
+    setGroupApproval(id, groupId, approved) {
+        if (!validGroupId(groupId) || typeof approved !== "boolean") {
+            throw new Error("Invalid group approval.");
+        }
+        const account = this.accounts.get(id);
+        if (!account) throw new Error("Account not found.");
+        const groups = new Set(account.approvedGroups);
+        if (approved) groups.add(groupId);
+        else groups.delete(groupId);
+        if (groups.size > MAX_APPROVED_GROUPS) throw new Error("Group approval limit exceeded.");
+        account.approvedGroups = [...groups].sort();
+        return this.get(id);
+    }
+
     getActive() {
         return this.activeAccountId
             ? this.get(this.activeAccountId)
@@ -66,4 +87,4 @@ class AccountRegistry {
     }
 }
 
-module.exports = { AccountRegistry };
+module.exports = { AccountRegistry, validGroupId, MAX_APPROVED_GROUPS };

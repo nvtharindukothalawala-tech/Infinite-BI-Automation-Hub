@@ -157,3 +157,16 @@ test("updates saved account selection", t => {
         second.id
     );
 });
+
+test("rejects malformed or duplicate stored permissions without replacing file", t => {
+    const store = setup(t);
+    const account = new AccountRegistry().create("A");
+    for (const groups of [null, {}, "123@g.us", ["123@c.us"], ["123@g.us", "123@g.us"], ["123@g.us\n"], Array.from({length: 1001}, (_, i) => `${i}@g.us`)]) {
+        const data = { version: 1, accounts: [{ ...account, approvedGroups: groups }], activeAccountId: null };
+        const raw = JSON.stringify(data);
+        fs.writeFileSync(store.filePath, raw);
+        assert.throws(() => store.load(), /Invalid stored group permissions/);
+        assert.throws(() => store.save(data), /Invalid stored group permissions/);
+        assert.equal(fs.readFileSync(store.filePath, "utf8"), raw);
+    }
+});

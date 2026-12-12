@@ -21,7 +21,7 @@ class AccountManager {
                 status: "disconnected",
                 connected: false,
                 authenticated: false,
-                approvedGroups: []
+                approvedGroups: [...account.approvedGroups]
             });
         }
 
@@ -65,6 +65,13 @@ class AccountManager {
     select(id) {
         return this.#update(
             registry => registry.select(id)
+        );
+    }
+
+    // Internal persistence only. API callers must verify live membership before approval.
+    setGroupApproval(id, groupId, approved) {
+        return this.#update(
+            registry => registry.setGroupApproval(id, groupId, approved)
         );
     }
 

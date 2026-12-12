@@ -1,6 +1,7 @@
 ﻿const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { validGroupId, MAX_APPROVED_GROUPS } = require("./account-registry");
 
 const ID_PATTERN =
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -39,12 +40,19 @@ class AccountStore {
                 throw new Error("Invalid stored account.");
             }
 
+            // Version 1 records written before group permissions had no field.
+            const groups = Object.hasOwn(account, "approvedGroups") ? account.approvedGroups : [];
+            if (!Array.isArray(groups) || groups.length > MAX_APPROVED_GROUPS ||
+                !Array.from(groups).every(validGroupId) || new Set(groups).size !== groups.length) {
+                throw new Error("Invalid stored group permissions.");
+            }
             ids.add(account.id);
 
             return {
                 id: account.id,
                 label: account.label.trim(),
-                clientId: account.clientId
+                clientId: account.clientId,
+                approvedGroups: [...groups].sort()
             };
         });
 
