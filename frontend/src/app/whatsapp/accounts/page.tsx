@@ -75,44 +75,115 @@ export default function WhatsAppAccountsPage() {
   const qrTarget = useRef<string | null>(null);
   const qrRequest = useRef<AbortController | null>(null);
   const qrExpiry = useRef<number | null>(null);
+  const qrPollTimer = useRef<number | null>(null);
   const cancelQR = useCallback(() => {
-    qrRequest.current?.abort();
+    const id = qrTarget.current;
+    const controller = qrRequest.current;
+    controller?.abort();
     qrRequest.current = null;
     if (qrExpiry.current !== null) window.clearTimeout(qrExpiry.current);
+    if (qrPollTimer.current !== null) window.clearTimeout(qrPollTimer.current);
     qrExpiry.current = null;
+    qrPollTimer.current = null;
     qrTarget.current = null;
+    if (id && controller && statusRequests.current.get(id) === controller) {
+      statusRequests.current.delete(id);
+      return id;
+    }
+    return null;
   }, []);
   const closeQR = useCallback(() => {
-    cancelQR();
+    const released = cancelQR();
+    if (released) setRowChecks(previous => ({ ...previous, [released]: { ...previous[released], pending: false } }));
     setQRPanel(null);
   }, [cancelQR]);
 
-  async function showQR(id: string) {
+  function showQR(id: string) {
     if (!accounts?.some(a => a.id === id) || lock.current || requestRef.current || uncertain || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") return;
     closeQR();
     const controller = new AbortController();
     qrRequest.current = controller;
     qrTarget.current = id;
     const current = () => mounted.current && !controller.signal.aborted && qrRequest.current === controller && qrTarget.current === id;
-    setQRPanel({ id, image: null, pending: true, message: "Checking authentication QR…" });
-    try {
-      const response = await fetch(`${endpoint}/${id}/qr-image`, {
-        headers: requestHeaders, cache: "no-store", redirect: "error",
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
-      });
-      if (response.status !== 200) throw new Error("QR unavailable");
-      const result = qrImageSchema.parse(await response.json());
-      if (result.id !== id) throw new Error("Identity mismatch");
+    const clearExpiry = () => {
+      if (qrExpiry.current !== null) window.clearTimeout(qrExpiry.current);
+      qrExpiry.current = null;
+    };
+    const schedule = () => {
+      if (current()) qrPollTimer.current = window.setTimeout(() => { void poll(); }, 3000);
+    };
+    async function poll() {
       if (!current()) return;
-      setQRPanel({ id, image: result.image, pending: false, message: result.qrAvailable ? "Scan using WhatsApp Linked devices. Refresh if the code expires." : "No QR is currently available. Refresh QR or check account status." });
-      if (result.qrAvailable) {
-        qrExpiry.current = window.setTimeout(() => {
-          if (current()) setQRPanel({ id, image: null, pending: false, message: "QR display cleared. Refresh to retrieve the current code." });
-        }, 15000);
+      if (lock.current || requestRef.current || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") {
+        closeQR();
+        return;
       }
-    } catch {
-      if (current()) setQRPanel({ id, image: null, pending: false, message: "QR unavailable. Refresh to try again." });
+      // Share the existing per-account read lock with manual status checks.
+      if (statusRequests.current.has(id)) { schedule(); return; }
+      statusRequests.current.set(id, controller);
+      setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: true } }));
+      const ownsRead = () => current() && statusRequests.current.get(id) === controller;
+      let again = false;
+      let statusVerified = false;
+      try {
+        const response = await fetch(`${endpoint}/${id}/status`, {
+          headers: requestHeaders, cache: "no-store", redirect: "error",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+        });
+        if (response.status !== 200) throw new Error("Status unavailable");
+        const result = statusSchema.parse(await response.json());
+        if (result.account.id !== id) throw new Error("Identity mismatch");
+        if (!ownsRead()) return;
+        const account = result.account;
+        statusVerified = true;
+        setAccounts(previous => previous?.map(item => item.id === id ? account : item) ?? null);
+        setRowChecks(previous => ({ ...previous, [id]: { pending: true, error: "", checkedAt: new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Colombo" }) } }));
+        if (account.connected) { closeQR(); return; }
+        const action = operations.current.get(id);
+        if (["auth_failure", "error"].includes(account.status) || (account.status === "disconnected" && action !== "connect" && action !== "reconnect") || account.status === "disconnecting") {
+          clearExpiry();
+          setQRPanel({ id, image: null, pending: false, message: "Authentication monitoring stopped. Check account status before reconnecting." });
+          return;
+        }
+        if (!account.qrReady || account.authenticated) {
+          clearExpiry();
+          setQRPanel({ id, image: null, pending: false, message: account.authenticated ? "Authenticated. Waiting for connection readiness…" : "Waiting for authentication QR…" });
+          again = true;
+          return;
+        }
+        // Keep the old image only until its independent display timer expires,
+        // or until this verified read replaces it. Never extend that timer on failure.
+        const qrResponse = await fetch(`${endpoint}/${id}/qr-image`, {
+          headers: requestHeaders, cache: "no-store", redirect: "error",
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+        });
+        if (qrResponse.status !== 200) throw new Error("QR unavailable");
+        const qr = qrImageSchema.parse(await qrResponse.json());
+        if (qr.id !== id) throw new Error("Identity mismatch");
+        if (!ownsRead()) return;
+        clearExpiry();
+        setQRPanel({ id, image: qr.image, pending: false, message: qr.qrAvailable ? "Scan using WhatsApp Linked devices. Monitoring automatically." : "Waiting for the current QR…" });
+        if (qr.qrAvailable) {
+          qrExpiry.current = window.setTimeout(() => {
+            if (current()) setQRPanel(previous => previous?.id === id ? { ...previous, image: null, message: "QR display cleared. Checking for a current code…" } : previous);
+          }, 15000);
+        }
+        again = true;
+      } catch {
+        if (!ownsRead()) return;
+        clearExpiry();
+        setQRPanel({ id, image: null, pending: false, message: "Authentication monitoring paused. Refresh QR to try again." });
+        if (!statusVerified) setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: true, error: "Status unavailable. Last known state shown." } }));
+      } finally {
+        if (statusRequests.current.get(id) === controller) {
+          statusRequests.current.delete(id);
+          if (mounted.current) setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: false } }));
+        }
+        if (again) schedule();
+      }
     }
+    setQRPanel({ id, image: null, pending: true, message: "Checking authentication QR…" });
+    void poll();
   }
 
   const cancelStatusRequests = useCallback(() => {
@@ -203,6 +274,7 @@ export default function WhatsAppAccountsPage() {
     setOperationStates(previous => ({ ...previous, [id]: { action, pending: true, review: false, message: `${actionLabels[action]} in progress…` } }));
     let message = "Operation outcome unverified. Refresh status and review before retrying.";
     let needsReview = true;
+    let continueQR = false;
     try {
       const response = await fetch(`${endpoint}/${id}/${action}`, {
         method: "POST", headers: { ...requestHeaders, "Content-Type": "application/json" },
@@ -222,12 +294,14 @@ export default function WhatsAppAccountsPage() {
       setAccounts(previous => previous?.map(item => item.id === id ? result.account : item) ?? null);
       setRowChecks(previous => ({ ...previous, [id]: { pending: false, error: "", checkedAt: new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Colombo" }) } }));
       needsReview = false;
+      continueQR = action !== "disconnect" && ["initializing", "qr_ready", "authenticated"].includes(result.account.status);
       message = `${actionLabels[action]} response received. ${statusDisplay[result.account.status].label}.`;
     } catch {
       // Never retry a mutation automatically.
     } finally {
       statusRequests.current.get(id)?.abort();
       statusRequests.current.delete(id);
+      const reopenQR = qrTarget.current === id && continueQR && !needsReview;
       if (qrTarget.current === id) closeQR();
       operations.current.delete(id);
       if (needsReview) reviewRequired.current.add(id);
@@ -236,6 +310,7 @@ export default function WhatsAppAccountsPage() {
         setReviewReady(previous => ({ ...previous, [id]: false }));
         setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: false, error: needsReview ? "Last known state shown. Refresh status." : "" } }));
         setOperationStates(previous => ({ ...previous, [id]: { action, pending: false, review: needsReview, message } }));
+        if (reopenQR) showQR(id);
       }
     }
   }
@@ -347,7 +422,7 @@ export default function WhatsAppAccountsPage() {
             <h2 id="qr-heading" className="font-bold">WhatsApp QR — {accounts?.find(a => a.id === qrPanel.id)?.label}</h2>
             <p role="status" className="text-sm text-slate-700">{qrPanel.message}</p>
             {qrPanel.image && <Image unoptimized src={qrPanel.image} width={256} height={256} alt="WhatsApp authentication QR" className="h-64 w-64 max-w-full object-contain" onError={() => { closeQR(); }} />}
-            <p className="text-xs text-slate-600">Keep this code private. Its display is limited to 15 seconds; this is not a guarantee of WhatsApp code validity.</p>
+            <p className="text-xs text-slate-600">Keep this code private. Each verified image is cleared after 15 seconds unless refreshed; this is not a guarantee of WhatsApp code validity.</p>
             <div className="flex flex-wrap gap-2">
               <button type="button" disabled={qrPanel.pending} onClick={() => void showQR(qrPanel.id)} className="rounded-lg bg-blue-600 px-3 py-2 text-sm text-white disabled:opacity-50">Refresh QR</button>
               <button type="button" onClick={closeQR} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">Close QR</button>
@@ -395,7 +470,7 @@ export default function WhatsAppAccountsPage() {
         </section>
         <section className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <h2 className="flex items-center gap-2 font-semibold"><ShieldCheck className="h-5 w-5" aria-hidden="true" />Account management mode</h2>
-          <p className="mt-1">Registration creates an account record only. Connection controls manage independent sessions. QR authentication uses account-specific images. Refresh QR and account status to check current authentication. Message delivery remains disabled.</p>
+          <p className="mt-1">Registration creates an account record only. Connection controls manage independent sessions. QR authentication uses account-specific images. An open QR panel checks authentication automatically. Manual refresh remains available. Message delivery remains disabled.</p>
         </section>
       </main>
     </div>
