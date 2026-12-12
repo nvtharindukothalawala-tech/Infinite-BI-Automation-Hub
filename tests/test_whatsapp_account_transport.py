@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from backend.app.services import whatsapp_accounts as transport
 
 ID = "01234567-89ab-4cde-8123-456789abcdef"
+PNG_FIXTURE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII='
 TOKEN = "test-" + "a" * 32
 ACCOUNT = dict(id=ID, label="Demo", status="disconnected", connected=False,
                authenticated=False, qrReady=False, initializing=False)
@@ -42,7 +43,7 @@ def mocked(monkeypatch, payload, status=200):
 
 @pytest.mark.parametrize("operation,method,suffix,timeout", [
     ("list", "GET", "", 5), ("create", "POST", "", 10),
-    ("status", "GET", "/status", 5), ("qr", "GET", "/qr", 5), ("connect", "POST", "/connect", 195),
+    ("status", "GET", "/status", 5), ("qr", "GET", "/qr", 5), ("qr-image", "GET", "/qr-image", 5), ("connect", "POST", "/connect", 195),
     ("disconnect", "POST", "/disconnect", 60), ("reconnect", "POST", "/reconnect", 255),
 ])
 def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
@@ -52,6 +53,8 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
         payload = {"accounts": [dict(ACCOUNT, private="secret")], "activeAccountId": ID}
     if operation == "qr":
         payload = {"qrAvailable": True, "qr": "fictional,qr,value"}
+    if operation == "qr-image":
+        payload = {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE}
     if operation == "create":
         kwargs["label"] = " Demo "
     opener, build = mocked(monkeypatch, payload, 201 if operation == "create" else 200)
@@ -64,7 +67,7 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
     assert "private" not in str(result)
     assert build.call_args.args[0].proxies == {}
     assert build.call_args.args[1].redirect_request(request, None, 302, "Found", {}, "https://example.invalid") is None
-    if operation == "qr":
+    if operation in ("qr", "qr-image"):
         assert result == payload
         assert request.data is None
     if operation == "create":
@@ -180,6 +183,34 @@ def test_qr_transport_error_does_not_leak_secret(monkeypatch):
     opener.open.side_effect = URLError("fictional-secret")
     with pytest.raises(HTTPException) as result:
         transport.account_request("qr", account_id=ID)
+    assert result.value.status_code == 503
+    assert result.value.detail == "Account service unavailable."
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"id": ID, "qrAvailable": False, "image": None},
+    {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE},
+])
+def test_qr_image_valid(monkeypatch, payload):
+    mocked(monkeypatch, payload)
+    assert transport.account_request("qr-image", account_id=ID) == payload
+
+
+@pytest.mark.parametrize("payload", [
+    {"id": "11234567-89ab-4cde-8123-456789abcdef", "qrAvailable": True, "image": PNG_FIXTURE},
+    {"id": ID, "qrAvailable": True, "image": None},
+    {"id": ID, "qrAvailable": False, "image": PNG_FIXTURE},
+    {"id": ID, "qrAvailable": True, "image": "https://example.invalid/qr.png"},
+    {"id": ID, "qrAvailable": True, "image": "data:image/png;base64,iVBORw0KGgo="},
+    {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE + "!"},
+    {"id": ID, "qrAvailable": True, "image": "x" * 262145},
+    {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE, "qr": "secret"},
+])
+def test_qr_image_invalid(monkeypatch, payload):
+    opener, _ = mocked(monkeypatch, payload)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("qr-image", account_id=ID)
     assert result.value.status_code == 503
     assert result.value.detail == "Account service unavailable."
     assert opener.open.call_count == 1

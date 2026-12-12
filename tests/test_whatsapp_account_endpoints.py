@@ -12,6 +12,7 @@ from backend.app.services import whatsapp_accounts as transport
 
 ID = "01234567-89ab-4cde-8123-456789abcdef"
 BASE = "/api/whatsapp/accounts"
+PNG_FIXTURE = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII='
 TOKEN = "backend-test-" + "a" * 32
 INTERNAL = "internal-test-" + "b" * 32
 ACCOUNT = dict(id=ID, label="Demo", status="disconnected", connected=False,
@@ -21,6 +22,7 @@ CASES = [
     ("POST", BASE, "create", {"label": "Demo"}),
     ("GET", f"{BASE}/{ID}/status", "status", None),
     ("GET", f"{BASE}/{ID}/qr", "qr", None),
+    ("GET", f"{BASE}/{ID}/qr-image", "qr-image", None),
     *[("POST", f"{BASE}/{ID}/{op}", op, {}) for op in
       ("connect", "disconnect", "reconnect")],
 ]
@@ -79,6 +81,8 @@ def test_success(setup, method, path, operation, body):
         raw = {"accounts": [dict(ACCOUNT, private="hidden")], "activeAccountId": ID}
     if operation == "qr":
         expected = raw = {"qrAvailable": True, "qr": "fictional,qr,value"}
+    if operation == "qr-image":
+        expected = raw = {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE}
     response = io.BytesIO(json.dumps(raw).encode())
     response.status = 201 if operation == "create" else 200
     opener = Mock()
@@ -106,10 +110,10 @@ def test_invalid_create(setup, body):
     build.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["status", "qr", "connect", "disconnect", "reconnect"])
+@pytest.mark.parametrize("operation", ["status", "qr", "qr-image", "connect", "disconnect", "reconnect"])
 def test_invalid_id(setup, operation):
     client, build = setup
-    method = "GET" if operation in ("status", "qr") else "POST"
+    method = "GET" if operation in ("status", "qr", "qr-image") else "POST"
     assert call(client, method, f"{BASE}/invalid/{operation}", None).status_code == 400
     build.assert_not_called()
 
@@ -122,7 +126,6 @@ def test_extra_operation_fields(setup, operation):
 
 
 @pytest.mark.parametrize("method,path", [
-    ("GET", f"{BASE}/{ID}/qr-image"),
     ("POST", f"{BASE}/{ID}/select"),
     ("POST", f"{BASE}/{ID}/send"),
 ])
@@ -144,4 +147,10 @@ def test_qr_blocked_when_delivery_enabled(setup, monkeypatch):
     result = call(client, "GET", f"{BASE}/{ID}/qr", None)
     assert result.status_code == 403
     assert result.headers["cache-control"] == "no-store"
+    build.assert_not_called()
+
+
+def test_qr_image_wrong_method(setup):
+    client, build = setup
+    assert call(client, "POST", f"{BASE}/{ID}/qr-image", {}).status_code == 405
     build.assert_not_called()

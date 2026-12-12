@@ -12,7 +12,7 @@ function rejected() {
 
 export async function GET(request: NextRequest, context: Context) {
   const { id, action } = await context.params;
-  if (action !== "status" && action !== "qr") return rejected();
+  if (action !== "status" && action !== "qr" && action !== "qr-image") return rejected();
   return handleAccountRequest(request, action, id);
 }
 

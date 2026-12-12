@@ -16,11 +16,13 @@ const id = '01234567-89ab-4cde-8123-456789abcdef';
 const token = 'fictional-backend-token-' + 'a'.repeat(32);
 const account = { id, label: 'Fictional test account', status: 'disconnected', connected: false, authenticated: false, qrReady: false, initializing: false };
 const flags = ['WHATSAPP_GATEWAY_ENABLED', 'WHATSAPP_DEV_SEND_ENABLED', 'WHATSAPP_REPORT_SEND_ENABLED', 'WHATSAPP_DASHBOARD_TEST_SEND_ENABLED', 'INFINITE_FINANCIAL_DISTRIBUTION_ENABLED'];
+const pngFixture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII=';
 const cases = [
   ['GET', base, undefined, { accounts: [account], activeAccountId: id }, 200],
   ['POST', base, { label: account.label }, { account: { id, label: account.label } }, 201],
   ['GET', `${base}/${id}/status`, undefined, { account }, 200],
   ['GET', `${base}/${id}/qr`, undefined, { qrAvailable: true, qr: 'fictional,qr,value' }, 200],
+  ['GET', `${base}/${id}/qr-image`, undefined, { id, qrAvailable: true, image: pngFixture }, 200],
   ...['connect', 'disconnect', 'reconnect'].map(action => ['POST', `${base}/${id}/${action}`, {}, { account }, 200]),
 ];
 
@@ -159,6 +161,9 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['QR rejects query string', 'GET', `${base}/${id}/qr?x=1`, undefined, {}, 403],
     ['QR rejects invalid ID', 'GET', `${base}/invalid/qr`, undefined, {}, 400],
     ['QR rejects POST', 'POST', `${base}/${id}/qr`, {}, {}, 404],
+    ['QR image requires same origin', 'GET', `${base}/${id}/qr-image`, undefined, {'sec-fetch-site': 'cross-site'}, 403],
+    ['QR image requires header', 'GET', `${base}/${id}/qr-image`, undefined, {'x-import-request': ''}, 403],
+    ['QR image rejects POST', 'POST', `${base}/${id}/qr-image`, {}, {}, 404],
     ['selection unavailable', 'POST', `${base}/${id}/select`, {}, {}, 404],
     ['sending unavailable', 'POST', `${base}/${id}/send`, {}, {}, 404],
   ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
@@ -192,6 +197,18 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     reply = {status: 200, body: JSON.stringify(payload)};
     try { await check('GET', `${base}/${id}/qr`, undefined, 503, {forwarded: 1, expected: {error: 'Account service unavailable.'}}); } finally { reply = null; }
   });
+  for (const [name, payload, status] of [
+    ['QR image unavailable', {id, qrAvailable: false, image: null}, 200],
+    ['QR image wrong identity', {id: '11234567-89ab-4cde-8123-456789abcdef', qrAvailable: true, image: pngFixture}, 503],
+    ['QR image invalid PNG', {id, qrAvailable: true, image: 'data:image/png;base64,iVBORw0KGgo='}, 503],
+    ['QR image external URL', {id, qrAvailable: true, image: 'https://example.invalid/qr.png'}, 503],
+    ['QR image inconsistent', {id, qrAvailable: false, image: pngFixture}, 503],
+    ['QR image extra secret', {id, qrAvailable: true, image: pngFixture, qr: 'fictional'}, 503],
+    ['QR image oversized', {id, qrAvailable: true, image: 'a'.repeat(262145)}, 503],
+  ]) await t.test(name, async () => {
+    reply = {status: 200, body: JSON.stringify(payload)};
+    try { await check('GET', `${base}/${id}/qr-image`, undefined, status, {forwarded: 1, expected: status === 200 ? payload : {error: 'Account service unavailable.'}}); } finally { reply = null; }
+  });
   await stop();
   for (const [name, overrides] of [
     ['disabled V2 mode', {WHATSAPP_V2_ACCOUNT_MODE: 'false'}],
@@ -200,6 +217,6 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['isolated profile', {INFINITE_RUNTIME_PROFILE: 'isolated', INFINITE_API_BASE_URL: 'http://127.0.0.1:8001'}],
   ]) await t.test(name, async () => {
     await start(overrides);
-    try { await check('GET', base, undefined, 403); await check('GET', `${base}/${id}/qr`, undefined, 403); } finally { await stop(); }
+    try { await check('GET', base, undefined, 403); await check('GET', `${base}/${id}/qr`, undefined, 403); await check('GET', `${base}/${id}/qr-image`, undefined, 403); } finally { await stop(); }
   });
 });

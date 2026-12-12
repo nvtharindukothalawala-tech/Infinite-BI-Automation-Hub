@@ -1,5 +1,7 @@
 """Restricted internal transport for V2 account management (no delivery)."""
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -22,6 +24,7 @@ OPERATIONS = {
     "create": ("POST", "", 10),
     "status": ("GET", "/status", 5),
     "qr": ("GET", "/qr", 5),
+    "qr-image": ("GET", "/qr-image", 5),
     "connect": ("POST", "/connect", 195),
     "disconnect": ("POST", "/disconnect", 60),
     "reconnect": ("POST", "/reconnect", 255),
@@ -90,6 +93,27 @@ def _response(data, operation, account_id):
         if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
             raise ValueError("Invalid account selection")
         return {"accounts": accounts, "activeAccountId": active}
+    if operation == "qr-image":
+        if set(data) != {"id", "qrAvailable", "image"} or data["id"] != account_id or type(data["qrAvailable"]) is not bool:
+            raise ValueError("Invalid QR image response")
+        image = data["image"]
+        if data["qrAvailable"]:
+            prefix = "data:image/png;base64,"
+            if not isinstance(image, str) or len(image) > 262144 or not image.startswith(prefix):
+                raise ValueError("Invalid QR image")
+            encoded = image[len(prefix):]
+            try:
+                png = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise ValueError("Invalid QR image") from None
+            if base64.b64encode(png).decode("ascii") != encoded or not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 33 or png[8:16] != b"\x00\x00\x00\x0dIHDR" or not png.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+                raise ValueError("Invalid QR PNG")
+            width, height = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+            if not 1 <= width == height <= 2048:
+                raise ValueError("Invalid QR dimensions")
+        elif image is not None:
+            raise ValueError("Inconsistent QR image response")
+        return {"id": account_id, "qrAvailable": data["qrAvailable"], "image": image}
     if operation == "qr":
         # The QR is an authentication secret, not an account status object.
         # Accept only the existing internal service contract; never pass extra fields.

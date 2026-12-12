@@ -167,6 +167,15 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
     try { await check('GET', `${base}/${id}/qr`, undefined, 503, 1, {error: 'Account service unavailable.'}); } finally { reply = null; }
   });
   await t.test('QR rejects cross-site request', () => check('GET', `${base}/${id}/qr`, undefined, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
+  await t.test('QR image available through protected chain', async () => {
+    reply = {status: 200, body: {id, qrAvailable: true, image: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII='}};
+    try { await check('GET', `${base}/${id}/qr-image`, undefined, 200, 1, reply.body); } finally { reply = null; }
+  });
+  await t.test('QR image wrong identity rejected', async () => {
+    reply = {status: 200, body: {id: '11234567-89ab-4cde-8123-456789abcdef', qrAvailable: false, image: null}};
+    try { await check('GET', `${base}/${id}/qr-image`, undefined, 503, 1, {error: 'Account service unavailable.'}); } finally { reply = null; }
+  });
+  await t.test('QR image cross-site request rejected', () => check('GET', `${base}/${id}/qr-image`, undefined, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
   await t.test('selection unavailable', () => check('POST', `${base}/${id}/select`, {}, 404, 0));
   await t.test('sending unavailable', () => check('POST', `${base}/${id}/send`, {}, 404, 0));
   await t.test('duplicate registration conflict', () => check('POST', base, { label }, 409, 1));
