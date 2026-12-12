@@ -519,3 +519,81 @@ test("shutdown hides pending QR and ignores late readiness until initialization 
     assert.equal((await manager.shutdown()).completed, true);
     assert.equal(client.destroyed, true);
 });
+
+test("group retrieval is account specific and excludes private chat data", async () => {
+    const { manager, first, second, clients } = setup();
+    await manager.connect(first.id);
+    await manager.connect(second.id);
+    for (const account of [first, second]) clients.get(account.id).emit("ready");
+    clients.get(first.id).getChats = async () => [
+        { isGroup: false, id: { _serialized: "123@c.us" }, name: "Private" },
+        { isGroup: true, id: { _serialized: "123@g.us" }, name: "Zeta", participants: ["private"] },
+        { isGroup: true, id: { _serialized: "456-789@g.us" }, name: "Alpha" }
+    ];
+    clients.get(second.id).getChats = async () => [
+        { isGroup: true, id: { _serialized: "999@g.us" }, name: "Other" }
+    ];
+    assert.deepEqual(await manager.listGroups(first.id), [
+        { id: "456-789@g.us", name: "Alpha" }, { id: "123@g.us", name: "Zeta" }
+    ]);
+    assert.deepEqual(await manager.listGroups(second.id), [{ id: "999@g.us", name: "Other" }]);
+});
+
+test("group retrieval requires a ready account", async () => {
+    const { manager, first, clients } = setup();
+    await assert.rejects(manager.listGroups(first.id), /not ready/);
+    await assert.rejects(manager.listGroups("unknown"), /Account not found/);
+    await manager.connect(first.id);
+    clients.get(first.id).emit("authenticated");
+    await assert.rejects(manager.listGroups(first.id), /not ready/);
+});
+
+test("group reads block same-account cleanup but not other accounts", async () => {
+    const { manager, first, second, clients } = setup();
+    await manager.connect(first.id);
+    await manager.connect(second.id);
+    clients.get(first.id).emit("ready");
+    let finish;
+    clients.get(first.id).getChats = () => new Promise(resolve => { finish = resolve; });
+    const pending = manager.listGroups(first.id);
+    await assert.rejects(manager.listGroups(first.id), /already in progress/);
+    await assert.rejects(manager.disconnect(first.id), /already in progress/);
+    await assert.rejects(manager.reconnect(first.id), /already in progress/);
+    await manager.disconnect(second.id);
+    finish([]);
+    assert.deepEqual(await pending, []);
+    await manager.disconnect(first.id);
+});
+
+test("group reads discard results after disconnection or shutdown", async () => {
+    for (const shutdown of [false, true]) {
+        const { manager, first, clients } = setup();
+        await manager.connect(first.id);
+        const client = clients.get(first.id);
+        client.emit("ready");
+        let finish;
+        client.getChats = () => new Promise(resolve => { finish = resolve; });
+        const pending = manager.listGroups(first.id);
+        if (shutdown) assert.equal((await manager.shutdown()).completed, false);
+        else client.emit("disconnected");
+        finish([{ isGroup: true, id: { _serialized: "123@g.us" }, name: "Old" }]);
+        await assert.rejects(pending, /groups unavailable/);
+        if (shutdown) assert.equal((await manager.shutdown()).completed, true);
+    }
+});
+
+test("invalid group lists fail closed and errors do not expose private data", async () => {
+    const { manager, first, clients } = setup();
+    await manager.connect(first.id);
+    const client = clients.get(first.id);
+    client.emit("ready");
+    const group = { isGroup: true, id: { _serialized: "123@g.us" }, name: "Test" };
+    for (const value of [null, [group, group], [{ ...group, id: { _serialized: "private@c.us" } }], [{ ...group, name: "x".repeat(257) }]]) {
+        client.getChats = async () => value;
+        await assert.rejects(manager.listGroups(first.id), /^Error: Account groups unavailable\.$/);
+    }
+    client.getChats = async () => { throw new Error("private secret"); };
+    await assert.rejects(manager.listGroups(first.id), /^Error: Account groups unavailable\.$/);
+    client.getChats = async () => [];
+    assert.deepEqual(await manager.listGroups(first.id), []);
+});

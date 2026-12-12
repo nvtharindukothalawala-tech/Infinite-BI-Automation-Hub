@@ -66,6 +66,49 @@
             current.value === snapshot.value);
     }
 
+    async listGroups(id) {
+        this.#accounts.get(id);
+        const session = this.#sessions.get(id);
+        const ready = () => !this.#shuttingDown &&
+            this.#sessions.get(id) === session && session &&
+            !session.initializing && !session.stopping && !session.timedOut &&
+            session.authenticated && session.status === "ready";
+
+        if (!ready()) throw new Error("Account is not ready.");
+        if (session.groupRead) throw new Error("Client operation already in progress.");
+
+        // Hold the read lock until the underlying browser call actually settles.
+        session.groupRead = true;
+        try {
+            const chats = await session.client.getChats();
+            if (!ready()) throw new Error("Account is not ready.");
+            if (!Array.isArray(chats)) throw new Error("Invalid group list.");
+
+            const groups = [];
+            const seen = new Set();
+            for (const chat of chats) {
+                if (chat?.isGroup !== true) continue;
+                const groupId = chat.id?._serialized;
+                if (typeof groupId !== "string" ||
+                    !/^[0-9]+(?:-[0-9]+)?@g\.us$/.test(groupId) ||
+                    groupId.length > 100 || seen.has(groupId)) {
+                    throw new Error("Invalid group identity.");
+                }
+                const name = typeof chat.name === "string" ? chat.name.trim() : "";
+                if (name.length > 256 || groups.length >= 1000) {
+                    throw new Error("Group list exceeds limits.");
+                }
+                seen.add(groupId);
+                groups.push({ id: groupId, name: name || "(Unnamed Group)" });
+            }
+            return groups.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+        } catch {
+            throw new Error("Account groups unavailable.");
+        } finally {
+            session.groupRead = false;
+        }
+    }
+
     async connect(id) {
         const account = this.#accounts.get(id);
 
@@ -89,7 +132,8 @@
             qrRevision: null,
             initializing: true,
             stopping: false,
-            timedOut: false
+            timedOut: false,
+            groupRead: false
         };
 
         this.#sessions.set(id, session);
@@ -210,7 +254,7 @@
             return this.getStatus(id);
         }
 
-        if (session.initializing || session.stopping) {
+        if (session.initializing || session.stopping || session.groupRead) {
             throw new Error(
                 "Client operation already in progress."
             );
