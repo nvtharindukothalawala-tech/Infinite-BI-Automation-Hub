@@ -219,7 +219,7 @@ def test_openapi_documentation(client):
                     (path, method, operation)
                 )
 
-    assert len(operations) == 41
+    assert len(operations) == 42
 
     historical_endpoints = {
         (
@@ -257,6 +257,7 @@ def test_openapi_documentation(client):
         ("/api/whatsapp/accounts", "get"),
         ("/api/whatsapp/accounts", "post"),
         ("/api/whatsapp/accounts/{id}/status", "get"),
+        ("/api/whatsapp/accounts/{id}/qr", "get"),
         ("/api/whatsapp/accounts/{id}/connect", "post"),
         ("/api/whatsapp/accounts/{id}/disconnect", "post"),
         ("/api/whatsapp/accounts/{id}/reconnect", "post"),
@@ -280,7 +281,7 @@ def test_openapi_documentation(client):
     assert sum(
         bool(operation.get("security"))
         for _, _, operation in operations
-    ) == 39
+    ) == 40
 
     for path, _, operation in operations:
 

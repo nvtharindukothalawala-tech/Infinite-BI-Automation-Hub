@@ -21,6 +21,7 @@ OPERATIONS = {
     "list": ("GET", "", 5),
     "create": ("POST", "", 10),
     "status": ("GET", "/status", 5),
+    "qr": ("GET", "/qr", 5),
     "connect": ("POST", "/connect", 195),
     "disconnect": ("POST", "/disconnect", 60),
     "reconnect": ("POST", "/reconnect", 255),
@@ -89,6 +90,18 @@ def _response(data, operation, account_id):
         if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
             raise ValueError("Invalid account selection")
         return {"accounts": accounts, "activeAccountId": active}
+    if operation == "qr":
+        # The QR is an authentication secret, not an account status object.
+        # Accept only the existing internal service contract; never pass extra fields.
+        if set(data) != {"qrAvailable", "qr"} or type(data["qrAvailable"]) is not bool:
+            raise ValueError("Invalid QR response")
+        qr = data["qr"]
+        if data["qrAvailable"]:
+            if not isinstance(qr, str) or not 1 <= len(qr) <= 4096 or any(not 33 <= ord(c) <= 126 for c in qr):
+                raise ValueError("Invalid QR value")
+        elif qr is not None:
+            raise ValueError("Inconsistent QR response")
+        return {"qrAvailable": data["qrAvailable"], "qr": qr}
     account = _account(data.get("account"), status=operation != "create")
     if account_id is not None and account["id"] != account_id:
         raise ValueError("Account identity mismatch")

@@ -20,6 +20,7 @@ CASES = [
     ("GET", BASE, "list", None),
     ("POST", BASE, "create", {"label": "Demo"}),
     ("GET", f"{BASE}/{ID}/status", "status", None),
+    ("GET", f"{BASE}/{ID}/qr", "qr", None),
     *[("POST", f"{BASE}/{ID}/{op}", op, {}) for op in
       ("connect", "disconnect", "reconnect")],
 ]
@@ -76,6 +77,8 @@ def test_success(setup, method, path, operation, body):
     if operation == "list":
         expected = {"accounts": [ACCOUNT], "activeAccountId": ID}
         raw = {"accounts": [dict(ACCOUNT, private="hidden")], "activeAccountId": ID}
+    if operation == "qr":
+        expected = raw = {"qrAvailable": True, "qr": "fictional,qr,value"}
     response = io.BytesIO(json.dumps(raw).encode())
     response.status = 201 if operation == "create" else 200
     opener = Mock()
@@ -103,10 +106,10 @@ def test_invalid_create(setup, body):
     build.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["status", "connect", "disconnect", "reconnect"])
+@pytest.mark.parametrize("operation", ["status", "qr", "connect", "disconnect", "reconnect"])
 def test_invalid_id(setup, operation):
     client, build = setup
-    method = "GET" if operation == "status" else "POST"
+    method = "GET" if operation in ("status", "qr") else "POST"
     assert call(client, method, f"{BASE}/invalid/{operation}", None).status_code == 400
     build.assert_not_called()
 
@@ -119,11 +122,26 @@ def test_extra_operation_fields(setup, operation):
 
 
 @pytest.mark.parametrize("method,path", [
-    ("GET", f"{BASE}/{ID}/qr"),
+    ("GET", f"{BASE}/{ID}/qr-image"),
     ("POST", f"{BASE}/{ID}/select"),
     ("POST", f"{BASE}/{ID}/send"),
 ])
 def test_out_of_scope(setup, method, path):
     client, build = setup
     assert call(client, method, path, None).status_code == 404
+    build.assert_not_called()
+
+
+def test_qr_wrong_method(setup):
+    client, build = setup
+    assert call(client, "POST", f"{BASE}/{ID}/qr", {}).status_code == 405
+    build.assert_not_called()
+
+
+def test_qr_blocked_when_delivery_enabled(setup, monkeypatch):
+    client, build = setup
+    monkeypatch.setenv("WHATSAPP_GATEWAY_ENABLED", "true")
+    result = call(client, "GET", f"{BASE}/{ID}/qr", None)
+    assert result.status_code == 403
+    assert result.headers["cache-control"] == "no-store"
     build.assert_not_called()

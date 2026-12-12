@@ -42,7 +42,7 @@ def mocked(monkeypatch, payload, status=200):
 
 @pytest.mark.parametrize("operation,method,suffix,timeout", [
     ("list", "GET", "", 5), ("create", "POST", "", 10),
-    ("status", "GET", "/status", 5), ("connect", "POST", "/connect", 195),
+    ("status", "GET", "/status", 5), ("qr", "GET", "/qr", 5), ("connect", "POST", "/connect", 195),
     ("disconnect", "POST", "/disconnect", 60), ("reconnect", "POST", "/reconnect", 255),
 ])
 def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
@@ -50,6 +50,8 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
     payload = {"account": dict(ACCOUNT, private="secret")}
     if operation == "list":
         payload = {"accounts": [dict(ACCOUNT, private="secret")], "activeAccountId": ID}
+    if operation == "qr":
+        payload = {"qrAvailable": True, "qr": "fictional,qr,value"}
     if operation == "create":
         kwargs["label"] = " Demo "
     opener, build = mocked(monkeypatch, payload, 201 if operation == "create" else 200)
@@ -62,6 +64,9 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
     assert "private" not in str(result)
     assert build.call_args.args[0].proxies == {}
     assert build.call_args.args[1].redirect_request(request, None, 302, "Found", {}, "https://example.invalid") is None
+    if operation == "qr":
+        assert result == payload
+        assert request.data is None
     if operation == "create":
         assert json.loads(request.data) == {"label": "Demo"}
         assert result == {"account": {"id": ID, "label": "Demo"}}
@@ -81,7 +86,7 @@ def test_configuration_rejected(monkeypatch, key, value):
 
 
 @pytest.mark.parametrize("operation,kwargs", [
-    ("qr", {"account_id": ID}), ("select", {"account_id": ID}), ("send", {}),
+    ("qr", {"account_id": "../qr"}), ("select", {"account_id": ID}), ("send", {}),
     ("status", {"account_id": "../health"}), ("list", {"account_id": ID}),
     ("create", {"label": " "}), ("create", {"label": "a" * 81}),
     ("create", {"label": "\U0001f600" * 41}), ("connect", {"account_id": ID, "label": "x"}),
@@ -141,3 +146,40 @@ def test_oversized_response(monkeypatch):
     opener.open.return_value = response
     with pytest.raises(HTTPException):
         transport.account_request("list")
+
+
+@pytest.mark.parametrize("payload", [
+    {"qrAvailable": True, "qr": None},
+    {"qrAvailable": False, "qr": "fictional-secret"},
+    {"qrAvailable": 1, "qr": "fictional-secret"},
+    {"qrAvailable": True, "qr": ""},
+    {"qrAvailable": True, "qr": "x" * 4097},
+    {"qrAvailable": True, "qr": "fictional-secret\n"},
+    {"qrAvailable": True, "qr": 123},
+    {"qrAvailable": False},
+    {"qrAvailable": True, "qr": "fictional-secret", "private": "hidden"},
+])
+def test_invalid_qr_response(monkeypatch, payload):
+    opener, _ = mocked(monkeypatch, payload)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("qr", account_id=ID)
+    assert result.value.status_code == 503
+    assert result.value.detail == "Account service unavailable."
+    assert opener.open.call_count == 1
+
+
+def test_qr_unavailable(monkeypatch):
+    payload = {"qrAvailable": False, "qr": None}
+    opener, _ = mocked(monkeypatch, payload)
+    assert transport.account_request("qr", account_id=ID) == payload
+    assert opener.open.call_count == 1
+
+
+def test_qr_transport_error_does_not_leak_secret(monkeypatch):
+    opener, _ = mocked(monkeypatch, {})
+    opener.open.side_effect = URLError("fictional-secret")
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("qr", account_id=ID)
+    assert result.value.status_code == 503
+    assert result.value.detail == "Account service unavailable."
+    assert opener.open.call_count == 1
