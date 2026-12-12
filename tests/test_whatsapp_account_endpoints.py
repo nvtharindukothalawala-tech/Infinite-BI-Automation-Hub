@@ -24,7 +24,7 @@ CASES = [
     ("GET", f"{BASE}/{ID}/qr", "qr", None),
     ("GET", f"{BASE}/{ID}/qr-image", "qr-image", None),
     *[("POST", f"{BASE}/{ID}/{op}", op, {}) for op in
-      ("connect", "disconnect", "reconnect")],
+      ("connect", "disconnect", "reconnect", "select")],
 ]
 
 
@@ -81,6 +81,9 @@ def test_success(setup, method, path, operation, body):
         raw = {"accounts": [dict(ACCOUNT, private="hidden")], "activeAccountId": ID}
     if operation == "qr":
         expected = raw = {"qrAvailable": True, "qr": "fictional,qr,value"}
+    if operation == "select":
+        expected = {"activeAccount": {"id": ID, "label": "Demo"}}
+        raw = {"activeAccount": dict(ACCOUNT, private="hidden")}
     if operation == "qr-image":
         expected = raw = {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE}
     response = io.BytesIO(json.dumps(raw).encode())
@@ -110,7 +113,7 @@ def test_invalid_create(setup, body):
     build.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["status", "qr", "qr-image", "connect", "disconnect", "reconnect"])
+@pytest.mark.parametrize("operation", ["status", "qr", "qr-image", "connect", "disconnect", "reconnect", "select"])
 def test_invalid_id(setup, operation):
     client, build = setup
     method = "GET" if operation in ("status", "qr", "qr-image") else "POST"
@@ -118,7 +121,7 @@ def test_invalid_id(setup, operation):
     build.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["connect", "disconnect", "reconnect"])
+@pytest.mark.parametrize("operation", ["connect", "disconnect", "reconnect", "select"])
 def test_extra_operation_fields(setup, operation):
     client, build = setup
     assert call(client, "POST", f"{BASE}/{ID}/{operation}", {"send": True}).status_code == 422
@@ -126,7 +129,7 @@ def test_extra_operation_fields(setup, operation):
 
 
 @pytest.mark.parametrize("method,path", [
-    ("POST", f"{BASE}/{ID}/select"),
+    ("GET", f"{BASE}/{ID}/send"),
     ("POST", f"{BASE}/{ID}/send"),
 ])
 def test_out_of_scope(setup, method, path):

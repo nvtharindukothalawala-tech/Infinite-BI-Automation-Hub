@@ -16,6 +16,7 @@ const listSchema = z.object({ accounts: z.array(account), activeAccountId: ident
   const ids = new Set(value.accounts.map(a => a.id));
   return ids.size === value.accounts.length && (value.activeAccountId === null || ids.has(value.activeAccountId));
 });
+const selectionSchema = z.object({ activeAccount: publicAccount }).strict();
 const createSchema = z.object({ account: publicAccount }).strict();
 const statusSchema = z.object({ account }).strict();
 const qrSchema = z.discriminatedUnion("qrAvailable", [
@@ -40,8 +41,8 @@ const createInput = z.object({ label }).strict();
 const emptyInput = z.object({}).strict();
 const deliveryFlags = ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"];
 
-export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect";
-const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000 };
+export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect" | "select";
+const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000, select: 20000 };
 
 function fail(error: string, status: number) {
   return NextResponse.json({ error }, { status, headers });
@@ -124,6 +125,11 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
       return NextResponse.json(result, { headers });
     }
     if (operation === "qr") return NextResponse.json(qrSchema.parse(data), { headers });
+    if (operation === "select") {
+      const result = selectionSchema.parse(data);
+      if (result.activeAccount.id !== id) throw new Error("Account identity mismatch");
+      return NextResponse.json(result, { headers });
+    }
     const result = statusSchema.parse(data);
     if (result.account.id !== id) throw new Error("Account identity mismatch");
     return NextResponse.json(result, { headers });

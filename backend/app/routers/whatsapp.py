@@ -564,6 +564,11 @@ def whatsapp_account_qr_image(id: str):
     return account_request("qr-image", account_id=id)
 
 
+@router.post("/accounts/{id}/select")
+def select_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
+    return account_request("select", account_id=id)
+
+
 @router.post("/accounts/{id}/connect")
 def connect_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
     return account_request("connect", account_id=id)

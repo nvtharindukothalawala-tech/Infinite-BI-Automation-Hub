@@ -18,6 +18,6 @@ export async function GET(request: NextRequest, context: Context) {
 
 export async function POST(request: NextRequest, context: Context) {
   const { id, action } = await context.params;
-  if (action !== "connect" && action !== "disconnect" && action !== "reconnect") return rejected();
+  if (action !== "connect" && action !== "disconnect" && action !== "reconnect" && action !== "select") return rejected();
   return handleAccountRequest(request, action, id);
 }

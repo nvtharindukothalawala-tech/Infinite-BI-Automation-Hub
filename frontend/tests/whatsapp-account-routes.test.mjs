@@ -23,6 +23,7 @@ const cases = [
   ['GET', `${base}/${id}/status`, undefined, { account }, 200],
   ['GET', `${base}/${id}/qr`, undefined, { qrAvailable: true, qr: 'fictional,qr,value' }, 200],
   ['GET', `${base}/${id}/qr-image`, undefined, { id, qrAvailable: true, image: pngFixture }, 200],
+  ['POST', `${base}/${id}/select`, {}, { activeAccount: { id, label: account.label } }, 200],
   ...['connect', 'disconnect', 'reconnect'].map(action => ['POST', `${base}/${id}/${action}`, {}, { account }, 200]),
 ];
 
@@ -164,7 +165,10 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['QR image requires same origin', 'GET', `${base}/${id}/qr-image`, undefined, {'sec-fetch-site': 'cross-site'}, 403],
     ['QR image requires header', 'GET', `${base}/${id}/qr-image`, undefined, {'x-import-request': ''}, 403],
     ['QR image rejects POST', 'POST', `${base}/${id}/qr-image`, {}, {}, 404],
-    ['selection unavailable', 'POST', `${base}/${id}/select`, {}, {}, 404],
+    ['selection rejects GET', 'GET', `${base}/${id}/select`, undefined, {}, 404],
+    ['selection rejects cross-site', 'POST', `${base}/${id}/select`, {}, {'sec-fetch-site': 'cross-site'}, 403],
+    ['selection rejects extra fields', 'POST', `${base}/${id}/select`, {send: true}, {}, 400],
+    ['selection rejects wrong origin', 'POST', `${base}/${id}/select`, {}, {origin: 'https://example.invalid'}, 403],
     ['sending unavailable', 'POST', `${base}/${id}/send`, {}, {}, 404],
   ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
   for (const [name, value, method, endpoint, body, status] of [
@@ -181,6 +185,12 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     reply = value;
     try { await check(method, endpoint, body, status, {forwarded: 1}); } finally { reply = null; }
   });
+  for (const payload of [{activeAccount: {id: "11234567-89ab-4cde-8123-456789abcdef", label: account.label}}, {activeAccount: null}, {activeAccount: {id, label: account.label, private: token}}]) {
+    await t.test("selection rejects invalid response", async () => {
+      reply = {status: 200, body: JSON.stringify(payload)};
+      try { await check("POST", `${base}/${id}/select`, {}, 503, {forwarded: 1, expected: {error: "Account operation outcome unverified. Refresh account status before retrying."}}); } finally { reply = null; }
+    });
+  }
   await t.test('QR not available', async () => {
     reply = {status: 200, body: JSON.stringify({qrAvailable: false, qr: null})};
     try { await check('GET', `${base}/${id}/qr`, undefined, 200, {forwarded: 1, expected: {qrAvailable: false, qr: null}}); } finally { reply = null; }

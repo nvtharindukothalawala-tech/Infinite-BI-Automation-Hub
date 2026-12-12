@@ -44,6 +44,7 @@ def mocked(monkeypatch, payload, status=200):
 @pytest.mark.parametrize("operation,method,suffix,timeout", [
     ("list", "GET", "", 5), ("create", "POST", "", 10),
     ("status", "GET", "/status", 5), ("qr", "GET", "/qr", 5), ("qr-image", "GET", "/qr-image", 5), ("connect", "POST", "/connect", 195),
+    ("select", "POST", "/select", 10),
     ("disconnect", "POST", "/disconnect", 60), ("reconnect", "POST", "/reconnect", 255),
 ])
 def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
@@ -55,6 +56,8 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
         payload = {"qrAvailable": True, "qr": "fictional,qr,value"}
     if operation == "qr-image":
         payload = {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE}
+    if operation == "select":
+        payload = {"activeAccount": dict(ACCOUNT, private="secret")}
     if operation == "create":
         kwargs["label"] = " Demo "
     opener, build = mocked(monkeypatch, payload, 201 if operation == "create" else 200)
@@ -70,6 +73,9 @@ def test_allowlisted_requests(monkeypatch, operation, method, suffix, timeout):
     if operation in ("qr", "qr-image"):
         assert result == payload
         assert request.data is None
+    if operation == "select":
+        assert json.loads(request.data) == {}
+        assert result == {"activeAccount": {"id": ID, "label": "Demo"}}
     if operation == "create":
         assert json.loads(request.data) == {"label": "Demo"}
         assert result == {"account": {"id": ID, "label": "Demo"}}
@@ -89,7 +95,7 @@ def test_configuration_rejected(monkeypatch, key, value):
 
 
 @pytest.mark.parametrize("operation,kwargs", [
-    ("qr", {"account_id": "../qr"}), ("select", {"account_id": ID}), ("send", {}),
+    ("qr", {"account_id": "../qr"}), ("select", {"account_id": "invalid"}), ("send", {}),
     ("status", {"account_id": "../health"}), ("list", {"account_id": ID}),
     ("create", {"label": " "}), ("create", {"label": "a" * 81}),
     ("create", {"label": "\U0001f600" * 41}), ("connect", {"account_id": ID, "label": "x"}),
@@ -213,4 +219,20 @@ def test_qr_image_invalid(monkeypatch, payload):
         transport.account_request("qr-image", account_id=ID)
     assert result.value.status_code == 503
     assert result.value.detail == "Account service unavailable."
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("payload", [
+    {"activeAccount": {"id": "11234567-89ab-4cde-8123-456789abcdef", "label": "Other"}},
+    {"activeAccount": None},
+    {"activeAccount": {"id": ID, "label": " "}},
+    {"activeAccount": {"id": ID, "label": "Demo"}, "extra": True},
+    {"account": ACCOUNT},
+])
+def test_invalid_selection_response(monkeypatch, payload):
+    opener, _ = mocked(monkeypatch, payload)
+    with pytest.raises(HTTPException) as result:
+        transport.account_request("select", account_id=ID)
+    assert result.value.status_code == 503
+    assert "unverified" in result.value.detail
     assert opener.open.call_count == 1

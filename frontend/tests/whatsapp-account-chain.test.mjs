@@ -86,6 +86,7 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   }
   const calls = [];
   let registered = false;
+  let activeAccountId = null;
   let connected = false;
   let reply = null;
   const account = () => ({ id, label, status: connected ? 'ready' : 'disconnected', connected, authenticated: connected, qrReady: false, initializing: false });
@@ -96,7 +97,7 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
     if (req.headers['x-whatsapp-token'] !== internal) return res.writeHead(401).end();
     const send = (status, body) => res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     if (reply) return send(reply.status, reply.body);
-    if (req.method === 'GET' && req.url === base) return send(200, { accounts: registered ? [{ ...account(), private: internal }] : [], activeAccountId: registered ? id : null });
+    if (req.method === 'GET' && req.url === base) return send(200, { accounts: registered ? [{ ...account(), private: internal }] : [], activeAccountId });
     if (req.method === 'POST' && req.url === base) {
       if (registered) return send(409, { error: 'Already registered' });
       registered = true;
@@ -104,6 +105,10 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
     }
     if (registered && req.method === 'GET' && req.url === `${base}/${id}/status`) return send(200, { account: account() });
     if (registered && req.method === 'GET' && req.url === `${base}/${id}/qr`) return send(200, { qrAvailable: false, qr: null });
+    if (registered && req.method === 'POST' && req.url === `${base}/${id}/select`) {
+      activeAccountId = id;
+      return send(200, {activeAccount: {id, label, private: internal}});
+    }
     if (registered && req.method === 'POST') {
       for (const action of ['connect', 'disconnect', 'reconnect']) {
         if (req.url === `${base}/${id}/${action}`) {
@@ -138,7 +143,7 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   }
   await t.test('empty account list', () => check('GET', base, undefined, 200, 1, { accounts: [], activeAccountId: null }));
   await t.test('register account and strip private fields', () => check('POST', base, { label }, 201, 1, { account: { id, label } }));
-  await t.test('list registered account', () => check('GET', base, undefined, 200, 1, { accounts: [account()], activeAccountId: id }));
+  await t.test('list registered account', () => check('GET', base, undefined, 200, 1, { accounts: [account()], activeAccountId: null }));
   await t.test('individual status', () => check('GET', `${base}/${id}/status`, undefined, 200, 1, { account: account() }));
   for (const action of ['connect', 'disconnect', 'reconnect']) {
     await t.test(`simulated ${action}`, () => {
@@ -176,7 +181,9 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
     try { await check('GET', `${base}/${id}/qr-image`, undefined, 503, 1, {error: 'Account service unavailable.'}); } finally { reply = null; }
   });
   await t.test('QR image cross-site request rejected', () => check('GET', `${base}/${id}/qr-image`, undefined, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
-  await t.test('selection unavailable', () => check('POST', `${base}/${id}/select`, {}, 404, 0));
+  await t.test('select account through protected chain', () => check('POST', `${base}/${id}/select`, {}, 200, 1, {activeAccount: {id, label}}));
+  await t.test('list reflects selection without changing connection', () => check('GET', base, undefined, 200, 1, {accounts: [account()], activeAccountId: id}));
+  await t.test('selection rejects cross-site', () => check('POST', `${base}/${id}/select`, {}, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
   await t.test('sending unavailable', () => check('POST', `${base}/${id}/send`, {}, 404, 0));
   await t.test('duplicate registration conflict', () => check('POST', base, { label }, 409, 1));
   await t.test('wrong upstream account identity', async () => {

@@ -25,6 +25,7 @@ OPERATIONS = {
     "status": ("GET", "/status", 5),
     "qr": ("GET", "/qr", 5),
     "qr-image": ("GET", "/qr-image", 5),
+    "select": ("POST", "/select", 10),
     "connect": ("POST", "/connect", 195),
     "disconnect": ("POST", "/disconnect", 60),
     "reconnect": ("POST", "/reconnect", 255),
@@ -93,6 +94,13 @@ def _response(data, operation, account_id):
         if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
             raise ValueError("Invalid account selection")
         return {"accounts": accounts, "activeAccountId": active}
+    if operation == "select":
+        if set(data) != {"activeAccount"}:
+            raise ValueError("Invalid selection response")
+        selected = _account(data["activeAccount"], status=False)
+        if selected["id"] != account_id:
+            raise ValueError("Account identity mismatch")
+        return {"activeAccount": selected}
     if operation == "qr-image":
         if set(data) != {"id", "qrAvailable", "image"} or data["id"] != account_id or type(data["qrAvailable"]) is not bool:
             raise ValueError("Invalid QR image response")
