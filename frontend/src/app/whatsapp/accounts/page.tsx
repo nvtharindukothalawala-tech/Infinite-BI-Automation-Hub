@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import Link from "next/link";
+import Image from "next/image";
 import { FileSpreadsheet, Smartphone, Users, CheckCircle2, ShieldCheck } from "lucide-react";
 
 const identity = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
@@ -16,6 +17,11 @@ const listSchema = z.object({ accounts: z.array(accountSchema), activeAccountId:
   const ids = new Set(value.accounts.map(a => a.id));
   return ids.size === value.accounts.length && (value.activeAccountId === null || ids.has(value.activeAccountId));
 });
+const qrImageSchema = z.discriminatedUnion("qrAvailable", [
+  z.object({ id: identity, qrAvailable: z.literal(true), image: z.string().max(262144).regex(/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/) }).strict(),
+  z.object({ id: identity, qrAvailable: z.literal(false), image: z.null() }).strict(),
+]);
+type QRPanel = { id: string; image: string | null; pending: boolean; message: string };
 const createSchema = z.object({ account: publicAccount }).strict();
 const statusSchema = z.object({ account: accountSchema }).strict();
 const statusDisplay: Record<z.infer<typeof accountSchema>["status"], { label: string; color: string }> = {
@@ -65,6 +71,50 @@ export default function WhatsAppAccountsPage() {
   const [operationStates, setOperationStates] = useState<Record<string, OperationState>>({});
   const [reviewReady, setReviewReady] = useState<Record<string, boolean>>({});
 
+  const [qrPanel, setQRPanel] = useState<QRPanel | null>(null);
+  const qrTarget = useRef<string | null>(null);
+  const qrRequest = useRef<AbortController | null>(null);
+  const qrExpiry = useRef<number | null>(null);
+  const cancelQR = useCallback(() => {
+    qrRequest.current?.abort();
+    qrRequest.current = null;
+    if (qrExpiry.current !== null) window.clearTimeout(qrExpiry.current);
+    qrExpiry.current = null;
+    qrTarget.current = null;
+  }, []);
+  const closeQR = useCallback(() => {
+    cancelQR();
+    setQRPanel(null);
+  }, [cancelQR]);
+
+  async function showQR(id: string) {
+    if (!accounts?.some(a => a.id === id) || lock.current || requestRef.current || uncertain || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") return;
+    closeQR();
+    const controller = new AbortController();
+    qrRequest.current = controller;
+    qrTarget.current = id;
+    const current = () => mounted.current && !controller.signal.aborted && qrRequest.current === controller && qrTarget.current === id;
+    setQRPanel({ id, image: null, pending: true, message: "Checking authentication QR…" });
+    try {
+      const response = await fetch(`${endpoint}/${id}/qr-image`, {
+        headers: requestHeaders, cache: "no-store", redirect: "error",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]),
+      });
+      if (response.status !== 200) throw new Error("QR unavailable");
+      const result = qrImageSchema.parse(await response.json());
+      if (result.id !== id) throw new Error("Identity mismatch");
+      if (!current()) return;
+      setQRPanel({ id, image: result.image, pending: false, message: result.qrAvailable ? "Scan using WhatsApp Linked devices. Refresh if the code expires." : "No QR is currently available. Refresh QR or check account status." });
+      if (result.qrAvailable) {
+        qrExpiry.current = window.setTimeout(() => {
+          if (current()) setQRPanel({ id, image: null, pending: false, message: "QR display cleared. Refresh to retrieve the current code." });
+        }, 15000);
+      }
+    } catch {
+      if (current()) setQRPanel({ id, image: null, pending: false, message: "QR unavailable. Refresh to try again." });
+    }
+  }
+
   const cancelStatusRequests = useCallback(() => {
     for (const controller of statusRequests.current.values()) controller.abort();
     statusRequests.current.clear();
@@ -72,6 +122,7 @@ export default function WhatsAppAccountsPage() {
 
   const refresh = useCallback(async () => {
     if (lock.current || operations.current.size) return;
+    closeQR();
     requestRef.current?.abort();
     cancelStatusRequests();
     setRowChecks({});
@@ -98,7 +149,7 @@ export default function WhatsAppAccountsPage() {
       if (requestRef.current === controller) requestRef.current = null;
       if (!controller.signal.aborted && mounted.current) setLoading(false);
     }
-  }, [cancelStatusRequests]);
+  }, [cancelStatusRequests, closeQR]);
 
   useEffect(() => {
     mounted.current = true;
@@ -108,8 +159,9 @@ export default function WhatsAppAccountsPage() {
       window.clearTimeout(timer);
       requestRef.current?.abort();
       cancelStatusRequests();
+      cancelQR();
     };
-  }, [refresh, cancelStatusRequests]);
+  }, [refresh, cancelStatusRequests, cancelQR]);
 
   async function refreshStatus(id: string) {
     if (lock.current || requestRef.current || loading || !accounts?.some(a => a.id === id) || statusRequests.current.has(id)) return;
@@ -128,6 +180,7 @@ export default function WhatsAppAccountsPage() {
       const result = statusSchema.parse(await response.json());
       if (result.account.id !== id) throw new Error("Identity mismatch");
       if (!current()) return;
+      if (qrTarget.current === id && !result.account.qrReady) closeQR();
       setAccounts(previous => previous?.map(account => account.id === id ? result.account : account) ?? null);
       if (reviewRequired.current.has(id) && !operations.current.has(id) && !result.account.initializing && !["initializing", "disconnecting"].includes(result.account.status)) {
         reviewedStatus.current.add(id);
@@ -135,6 +188,7 @@ export default function WhatsAppAccountsPage() {
       }
       setRowChecks(previous => ({ ...previous, [id]: { pending: false, error: "", checkedAt: new Date().toLocaleTimeString("en-GB", { timeZone: "Asia/Colombo" }) } }));
     } catch {
+      if (current() && qrTarget.current === id) closeQR();
       if (current()) setRowChecks(previous => ({ ...previous, [id]: { ...previous[id], pending: false, error: "Status unavailable. Last known state shown." } }));
     } finally {
       if (statusRequests.current.get(id) === controller) statusRequests.current.delete(id);
@@ -144,6 +198,7 @@ export default function WhatsAppAccountsPage() {
   async function runConnection(id: string, action: ConnectionAction) {
     const account = accounts?.find(item => item.id === id);
     if (!account || lock.current || requestRef.current || loading || uncertain || operations.current.has(id) || reviewRequired.current.has(id) || statusRequests.current.has(id) || rowChecks[id]?.error || !allowedAction(account, action)) return;
+    if (qrTarget.current === id) closeQR();
     operations.current.set(id, action);
     setOperationStates(previous => ({ ...previous, [id]: { action, pending: true, review: false, message: `${actionLabels[action]} in progress…` } }));
     let message = "Operation outcome unverified. Refresh status and review before retrying.";
@@ -173,6 +228,7 @@ export default function WhatsAppAccountsPage() {
     } finally {
       statusRequests.current.get(id)?.abort();
       statusRequests.current.delete(id);
+      if (qrTarget.current === id) closeQR();
       operations.current.delete(id);
       if (needsReview) reviewRequired.current.add(id);
       reviewedStatus.current.delete(id);
@@ -196,6 +252,7 @@ export default function WhatsAppAccountsPage() {
     if (lock.current || operations.current.size || loading || accounts === null || uncertain) return;
     const parsed = labelSchema.safeParse(label);
     if (!parsed.success) { setError("Enter an account label of 1 to 80 characters."); return; }
+    closeQR();
     lock.current = true;
     setSaving(true);
     setError("");
@@ -285,6 +342,18 @@ export default function WhatsAppAccountsPage() {
           ))}
         </div>
         <p className="text-xs text-slate-600">Counts reflect the last successfully retrieved states. Refresh an account to check its current status.</p>
+        {qrPanel && (
+          <section aria-labelledby="qr-heading" className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
+            <h2 id="qr-heading" className="font-bold">WhatsApp QR — {accounts?.find(a => a.id === qrPanel.id)?.label}</h2>
+            <p role="status" className="text-sm text-slate-700">{qrPanel.message}</p>
+            {qrPanel.image && <Image unoptimized src={qrPanel.image} width={256} height={256} alt="WhatsApp authentication QR" className="h-64 w-64 max-w-full object-contain" onError={() => { closeQR(); }} />}
+            <p className="text-xs text-slate-600">Keep this code private. Its display is limited to 15 seconds; this is not a guarantee of WhatsApp code validity.</p>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={qrPanel.pending} onClick={() => void showQR(qrPanel.id)} className="rounded-lg bg-blue-600 px-3 py-2 text-sm text-white disabled:opacity-50">Refresh QR</button>
+              <button type="button" onClick={closeQR} className="rounded-lg border border-slate-300 px-3 py-2 text-sm">Close QR</button>
+            </div>
+          </section>
+        )}
         <section aria-labelledby="registered-accounts" className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 id="registered-accounts" className="font-bold">Registered accounts</h2>
@@ -308,6 +377,7 @@ export default function WhatsAppAccountsPage() {
                     </td>
                     <td className="space-y-1 p-3">
                       <button type="button" aria-label={`Refresh status for ${account.label}`} disabled={loading || saving || rowChecks[account.id]?.pending} onClick={() => void refreshStatus(account.id)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-700 disabled:opacity-50">{rowChecks[account.id]?.pending ? "Checking…" : "Refresh status"}</button>
+                      <button type="button" aria-label={`Show QR for ${account.label}`} disabled={loading || saving || uncertain || operationStates[account.id]?.review || Boolean(rowChecks[account.id]?.error) || operationStates[account.id]?.action === "disconnect" && operationStates[account.id]?.pending || !(account.qrReady || account.status === "initializing" || (operationStates[account.id]?.pending && operationStates[account.id]?.action !== "disconnect"))} onClick={() => void showQR(account.id)} className="rounded-lg border border-blue-300 px-3 py-2 text-sm text-blue-700 disabled:opacity-40">Show QR</button>
                       <div className="flex flex-wrap gap-2">
                         {(["connect", "disconnect", "reconnect"] as const).map(action => (
                           <button key={action} type="button" aria-label={`${actionLabels[action]} ${account.label}`} disabled={loading || saving || uncertain || operationStates[account.id]?.pending || operationStates[account.id]?.review || rowChecks[account.id]?.pending || Boolean(rowChecks[account.id]?.error) || !allowedAction(account, action)} onClick={() => void runConnection(account.id, action)} className={`rounded-lg px-3 py-2 text-sm font-semibold text-white disabled:opacity-40 ${action === "disconnect" ? "bg-red-700" : "bg-blue-600"}`}>{actionLabels[action]}</button>
@@ -325,7 +395,7 @@ export default function WhatsAppAccountsPage() {
         </section>
         <section className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
           <h2 className="flex items-center gap-2 font-semibold"><ShieldCheck className="h-5 w-5" aria-hidden="true" />Account management mode</h2>
-          <p className="mt-1">Registration creates an account record only. Connection controls manage independent sessions. QR authentication is not available on this page yet. Message delivery remains disabled.</p>
+          <p className="mt-1">Registration creates an account record only. Connection controls manage independent sessions. QR authentication uses account-specific images. Refresh QR and account status to check current authentication. Message delivery remains disabled.</p>
         </section>
       </main>
     </div>
