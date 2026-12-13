@@ -12,3 +12,9 @@ export const reportPrepareResult = z.object({
   preparation_status: z.enum(["READY_FOR_REVIEW", "ALREADY_SENT", "REVIEW_REQUIRED"]),
   delivery_enabled: z.literal(false), actual_sent: z.literal(false),
 }).strict();
+
+export const reportSendResult = z.object({
+  id: accountIdSchema, group_id: reportGroupIdSchema, batch_id: z.string().min(1).max(160),
+  delivery_status: z.enum(["SENT", "ALREADY_SENT", "REVIEW_REQUIRED"]),
+  actual_sent: z.boolean(),
+}).strict().refine(value => value.actual_sent === (value.delivery_status === "SENT"));
