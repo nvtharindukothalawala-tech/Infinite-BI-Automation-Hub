@@ -22,6 +22,9 @@ const groupList = { id, groups: [{ id: groupId, name: 'Fictional group', approve
 const preparePath = `${base}/${id}/report-prepare`;
 const prepareInput = { report_date: '2026-12-13', batch_id: 'fictional-batch', group_id: groupId, caption: 'Fictional report', approved: true, source_confirmed: true };
 const prepareResult = { id, group_id: groupId, batch_id: prepareInput.batch_id, preparation_status: 'READY_FOR_REVIEW', delivery_enabled: false, actual_sent: false };
+const sendPath = `${base}/${id}/report-send`;
+const sendResult = { id, group_id: groupId, batch_id: prepareInput.batch_id, delivery_status: 'SENT', actual_sent: true };
+const uncertainDelivery = {error: 'Delivery outcome unverified. Review history before any further action.'};
 const cases = [
   ['POST', preparePath, prepareInput, prepareResult, 200],
   ['GET', `${base}/${id}/groups`, undefined, groupList, 200],
@@ -94,8 +97,8 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     calls.push({ method: req.method, url: req.url, token: req.headers['x-api-key'], body: Buffer.concat(chunks).toString() });
     if (req.headers['x-api-key'] !== token) { res.writeHead(401).end(); return; }
     const entry = cases.find(([method, endpoint]) => method === req.method && endpoint === req.url);
-    if (!entry) { res.writeHead(404).end(); return; }
-    const value = reply ?? { status: entry[4], body: JSON.stringify(entry[3]) };
+    if (!entry && !(req.method === 'POST' && req.url === sendPath)) { res.writeHead(404).end(); return; }
+    const value = reply ?? (entry ? { status: entry[4], body: JSON.stringify(entry[3]) } : {status: 200, body: JSON.stringify(sendResult)});
     if (value.drop) { req.socket.destroy(); return; }
     res.writeHead(value.status, { 'content-type': 'application/json', ...value.headers });
     res.end(value.body);
@@ -115,7 +118,7 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     const probe = createServer();
     await listen(probe, 3000);
     await close(probe);
-    const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', INFINITE_API_BASE_URL: 'http://127.0.0.1:8000', INFINITE_RUNTIME_PROFILE: 'local', INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true', INFINITE_LOCAL_REPORTING_ENABLED: 'true', WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: 'fictional-unused-token-' + 'b'.repeat(32), ...Object.fromEntries(flags.map(key => [key, 'false'])), ...overrides };
+    const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', INFINITE_API_BASE_URL: 'http://127.0.0.1:8000', INFINITE_RUNTIME_PROFILE: 'local', INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true', INFINITE_LOCAL_REPORTING_ENABLED: 'true', WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'false', WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: 'fictional-unused-token-' + 'b'.repeat(32), ...Object.fromEntries(flags.map(key => [key, 'false'])), ...overrides };
     delete env.NODE_OPTIONS;
     child = spawn(process.execPath, [path.join(root, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '--hostname', '127.0.0.1', '--port', '3000'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let output = '';
@@ -279,7 +282,72 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     reply = {status, body: token};
     try { await check('POST', preparePath, prepareInput, status, {forwarded: 1}); } finally { reply = null; }
   });
+  await t.test('sending disabled by default', () => check('POST', sendPath, prepareInput, 403));
   await stop();
+  await start({WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'true'});
+  await t.test('configured preparation exposes availability but never sends', () => check('POST', preparePath, prepareInput, 200, {forwarded: 1, expected: {...prepareResult, delivery_configured: true}}));
+  for (const status of ['ALREADY_SENT', 'REVIEW_REQUIRED']) await t.test(`configured preparation blocks ${status}`, async () => {
+    const result = {...prepareResult, preparation_status: status};
+    reply = {status: 200, body: JSON.stringify(result)};
+    try { await check('POST', preparePath, prepareInput, 200, {forwarded: 1, expected: {...result, delivery_configured: false}}); } finally { reply = null; }
+  });
+  await t.test('sending forwards exactly one validated request', async () => {
+    await check('POST', sendPath, prepareInput, 200, {forwarded: 1, expected: sendResult});
+    assert.deepEqual(calls.at(-1), {method: 'POST', url: sendPath, token, body: JSON.stringify(prepareInput)});
+  });
+  for (const [name, method, endpoint, body, headers, status] of [
+    ['GET', 'GET', sendPath, undefined, {}, 404],
+    ['cross-site', 'POST', sendPath, prepareInput, {'sec-fetch-site': 'cross-site'}, 403],
+    ['origin', 'POST', sendPath, prepareInput, {origin: 'https://example.invalid'}, 403],
+    ['missing request header', 'POST', sendPath, prepareInput, {'x-import-request': ''}, 403],
+    ['query', 'POST', sendPath+'?retry=true', prepareInput, {}, 403],
+    ['account', 'POST', `${base}/invalid/report-send`, prepareInput, {}, 400],
+    ['recipient approval', 'POST', sendPath, {...prepareInput, approved: false}, {}, 400],
+    ['source approval', 'POST', sendPath, {...prepareInput, source_confirmed: false}, {}, 400],
+    ['extra ticket', 'POST', sendPath, {...prepareInput, ticket: 'a'.repeat(64)}, {}, 400],
+    ['invalid date', 'POST', sendPath, {...prepareInput, report_date: '2026-02-30'}, {}, 400],
+    ['invalid group', 'POST', sendPath, {...prepareInput, group_id: '123@c.us'}, {}, 400],
+    ['empty caption', 'POST', sendPath, {...prepareInput, caption: ' '}, {}, 400],
+    ['oversized body', 'POST', sendPath, {...prepareInput, caption: 'a'.repeat(5000)}, {}, 400],
+    ['wrong content type', 'POST', sendPath, prepareInput, {'content-type': 'text/plain'}, 415],
+    ['internal claim action', 'POST', `${base}/${id}/delivery-claim`, {ticket: 'a'.repeat(64)}, {}, 404],
+  ]) await t.test(`sending rejects ${name}`, () => check(method, endpoint, body, status, {headers}));
+  for (const status of ['ALREADY_SENT', 'REVIEW_REQUIRED']) await t.test(`sending preserves ${status}`, async () => {
+    const result = {...sendResult, delivery_status: status, actual_sent: false};
+    reply = {status: 200, body: JSON.stringify(result)};
+    try { await check('POST', sendPath, prepareInput, 200, {forwarded: 1, expected: result}); } finally { reply = null; }
+  });
+  for (const [name, changes] of [
+    ['wrong account', {id: '11234567-89ab-4cde-8123-456789abcdef'}],
+    ['wrong group', {group_id: '999@g.us'}],
+    ['wrong batch', {batch_id: 'wrong'}],
+    ['unverified success', {actual_sent: false}],
+    ['inconsistent duplicate', {delivery_status: 'ALREADY_SENT'}],
+    ['inconsistent review', {delivery_status: 'REVIEW_REQUIRED'}],
+    ['unknown status', {delivery_status: 'PENDING'}],
+    ['private field', {secret: token}],
+  ]) await t.test(`sending rejects ${name}`, async () => {
+    reply = {status: 200, body: JSON.stringify({...sendResult, ...changes})};
+    try { await check('POST', sendPath, prepareInput, 503, {forwarded: 1, expected: uncertainDelivery}); } finally { reply = null; }
+  });
+  for (const [name, value] of [
+    ...[403, 409, 503].map(status => [`backend ${status}`, {status, body: token}]),
+    ['connection drop', {drop: true}],
+    ['redirect', {status: 302, body: '', headers: {location: 'http://127.0.0.1:8000/forbidden'}}],
+    ['malformed response', {status: 200, body: '{'}],
+  ]) await t.test(`sending handles ${name} without retry`, async () => {
+    reply = value;
+    try { await check('POST', sendPath, prepareInput, 503, {forwarded: 1, expected: uncertainDelivery}); } finally { reply = null; }
+  });
+  await stop();
+  for (const [name, overrides] of [
+    ['invalid mode', {WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'TRUE'}],
+    ['disabled reporting', {WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'true', INFINITE_LOCAL_REPORTING_ENABLED: 'false'}],
+    ['legacy delivery conflict', {WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'true', WHATSAPP_GATEWAY_ENABLED: 'true'}],
+  ]) await t.test(`sending rejects ${name}`, async () => {
+    await start(overrides);
+    try { await check('POST', sendPath, prepareInput, 403); } finally { await stop(); }
+  });
   await t.test('preparation rejects disabled local reporting', async () => {
     await start({INFINITE_LOCAL_REPORTING_ENABLED: 'false'});
     try { await check('POST', preparePath, prepareInput, 403); } finally { await stop(); }
