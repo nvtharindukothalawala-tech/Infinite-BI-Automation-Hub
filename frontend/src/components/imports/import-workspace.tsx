@@ -416,6 +416,8 @@ export function ImportWorkspace({
     useState(false);
 
   const deliveryTestLock = useRef(false);
+  const [deliveryReviewRequired, setDeliveryReviewRequired] = useState(false);
+  const deliveryReviewLock = useRef(false);
 
   const [deliveryHistoryVersion, setDeliveryHistoryVersion] =
     useState(0);
@@ -470,6 +472,23 @@ export function ImportWorkspace({
     execution?.financial_review_only === false ||
     result?.warnings.includes("Financial review only - distribution prohibited.") === true
   );
+
+  function beginAccountDelivery() {
+    if (deliveryReviewLock.current || deliveryTestLock.current || inFlight.current || busy || executing || outcomeUnknown || reviewOnly || !execution || previewFailed) return false;
+    deliveryTestLock.current = true;
+    setDeliveryTesting(true);
+    return true;
+  }
+
+  function endAccountDelivery(reviewRequired: boolean) {
+    if (reviewRequired) {
+      deliveryReviewLock.current = true;
+      setDeliveryReviewRequired(true);
+    }
+    deliveryTestLock.current = false;
+    setDeliveryTesting(false);
+    setDeliveryHistoryVersion(previous => previous + 1);
+  }
 
   async function sendReport() {
     if (reviewOnly) return;
@@ -859,7 +878,7 @@ export function ImportWorkspace({
               {!reviewOnly && !reportSendingEnabled && <p className="text-xs text-slate-500">Direct report sending is disabled. Manual sharing remains available.</p>}
               {whatsappConnected && !reportGroups.length && <p className="text-xs text-slate-500">No company-approved report destinations configured.</p>}
               <div className="space-y-1 border-t border-slate-200 pt-3"><h3 className="text-sm font-semibold">Delivery activity</h3>{groups.length ? groups.map(group=><div key={group} className="flex justify-between gap-2 text-xs"><span className="break-all">{groupNames[group]}</span><span className="text-right text-slate-500">{deliveryResults[group] || "Ready"}</span></div>):<p className="text-xs text-slate-500">No destinations selected.</p>}</div>
-              {!reviewOnly && execution && !previewFailed && <AccountReportPreparation key={`${execution.report_date}:${execution.batch_id}`} reportDate={execution.report_date} batchId={execution.batch_id} disabled={busy || executing || deliveryTesting || outcomeUnknown}/>}
+              {!reviewOnly && execution && !previewFailed && <AccountReportPreparation key={`${execution.report_date}:${execution.batch_id}`} reportDate={execution.report_date} batchId={execution.batch_id} disabled={busy || executing || deliveryTesting || outcomeUnknown} deliveryReviewRequired={deliveryReviewRequired} beginDelivery={beginAccountDelivery} endDelivery={endAccountDelivery}/>}
               <DeliveryHistory refreshKey={deliveryHistoryVersion} />
               {!reviewOnly && execution && files.sales && files.returns && <DemoWhatsAppShare key={execution.batch_id} execution={execution} sales={files.sales} returns={files.returns} deliveryBusy={deliveryTesting}/>}
             </section>

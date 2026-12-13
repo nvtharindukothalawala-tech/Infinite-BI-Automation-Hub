@@ -170,7 +170,7 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
     if (preparation) {
       const result = reportPrepareResult.parse(data);
       if (result.id !== id || result.group_id !== groupId || result.batch_id !== batchId) throw new Error("Report preparation identity mismatch");
-      return NextResponse.json(result, { headers });
+      return NextResponse.json(deliveryMode === "true" ? { ...result, delivery_configured: result.preparation_status === "READY_FOR_REVIEW" } : result, { headers });
     }
     if (groupMutation) {
       const result = groupPermissionSchema.parse(data);

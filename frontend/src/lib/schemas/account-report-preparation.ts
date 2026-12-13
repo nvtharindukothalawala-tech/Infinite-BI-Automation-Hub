@@ -13,6 +13,8 @@ export const reportPrepareResult = z.object({
   delivery_enabled: z.literal(false), actual_sent: z.literal(false),
 }).strict();
 
+export const reportPrepareUiResult = reportPrepareResult.extend({ delivery_configured: z.boolean().optional() });
+
 export const reportSendResult = z.object({
   id: accountIdSchema, group_id: reportGroupIdSchema, batch_id: z.string().min(1).max(160),
   delivery_status: z.enum(["SENT", "ALREADY_SENT", "REVIEW_REQUIRED"]),
