@@ -38,11 +38,18 @@ const qrImageSchema = z.discriminatedUnion("qrAvailable", [
   z.object({ id: identity, qrAvailable: z.literal(false), image: z.null() }).strict(),
 ]);
 const createInput = z.object({ label }).strict();
+const groupIdentity = z.string().max(100).regex(/^[0-9]+(?:-[0-9]+)?@g\.us$/).refine(value => !/\s/.test(value));
+const groupInput = z.object({ groupId: groupIdentity }).strict();
+const groupListSchema = z.object({ id: identity, groups: z.array(z.object({ id: groupIdentity, name: z.string().min(1).max(256).refine(name => Boolean(name.trim())), approved: z.boolean() }).strict()).max(1000), approvedGroupIds: z.array(groupIdentity).max(1000) }).strict().refine(value => {
+  const approved = new Set(value.approvedGroupIds);
+  return approved.size === value.approvedGroupIds.length && new Set(value.groups.map(group => group.id)).size === value.groups.length && value.groups.every(group => group.approved === approved.has(group.id));
+});
+const groupPermissionSchema = z.object({ id: identity, groupId: groupIdentity, approved: z.boolean() }).strict();
 const emptyInput = z.object({}).strict();
 const deliveryFlags = ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"];
 
-export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect" | "select";
-const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000, select: 20000 };
+export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect" | "select" | "groups" | "groups/approve" | "groups/revoke";
+const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000, select: 20000, groups: 30000, "groups/approve": 35000, "groups/revoke": 20000 };
 
 function fail(error: string, status: number) {
   return NextResponse.json({ error }, { status, headers });
@@ -71,7 +78,8 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, limit: numbe
 }
 
 export async function handleAccountRequest(request: NextRequest, operation: AccountOperation, id?: string) {
-  const post = operation !== "list" && operation !== "status" && operation !== "qr" && operation !== "qr-image";
+  const post = operation !== "list" && operation !== "status" && operation !== "qr" && operation !== "qr-image" && operation !== "groups";
+  const groupMutation = operation === "groups/approve" || operation === "groups/revoke";
   const uncertain = "Account operation outcome unverified. Refresh account status before retrying.";
   try {
     const local = getLocalRuntime();
@@ -94,11 +102,18 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
     const base = operation === "list" || operation === "create";
     if (base ? id !== undefined : !identity.safeParse(id).success) return fail("Invalid account ID.", 400);
     let payload: object | undefined;
+    let groupId: string | undefined;
     if (post) {
       if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return fail("JSON required.", 415);
       try {
         const data: unknown = JSON.parse(await readBounded(request.body, 4096));
-        payload = (operation === "create" ? createInput : emptyInput).parse(data);
+        if (groupMutation) {
+          const parsed = groupInput.parse(data);
+          groupId = parsed.groupId;
+          payload = parsed;
+        } else {
+          payload = (operation === "create" ? createInput : emptyInput).parse(data);
+        }
       } catch {
         return fail("Invalid account request.", 400);
       }
@@ -125,6 +140,16 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
       return NextResponse.json(result, { headers });
     }
     if (operation === "qr") return NextResponse.json(qrSchema.parse(data), { headers });
+    if (operation === "groups") {
+      const result = groupListSchema.parse(data);
+      if (result.id !== id) throw new Error("Account identity mismatch");
+      return NextResponse.json(result, { headers });
+    }
+    if (groupMutation) {
+      const result = groupPermissionSchema.parse(data);
+      if (result.id !== id || result.groupId !== groupId || result.approved !== (operation === "groups/approve")) throw new Error("Group permission mismatch");
+      return NextResponse.json(result, { headers });
+    }
     if (operation === "select") {
       const result = selectionSchema.parse(data);
       if (result.activeAccount.id !== id) throw new Error("Account identity mismatch");

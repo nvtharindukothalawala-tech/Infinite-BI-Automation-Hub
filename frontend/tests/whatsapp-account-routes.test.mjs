@@ -17,7 +17,12 @@ const token = 'fictional-backend-token-' + 'a'.repeat(32);
 const account = { id, label: 'Fictional test account', status: 'disconnected', connected: false, authenticated: false, qrReady: false, initializing: false };
 const flags = ['WHATSAPP_GATEWAY_ENABLED', 'WHATSAPP_DEV_SEND_ENABLED', 'WHATSAPP_REPORT_SEND_ENABLED', 'WHATSAPP_DASHBOARD_TEST_SEND_ENABLED', 'INFINITE_FINANCIAL_DISTRIBUTION_ENABLED'];
 const pngFixture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII=';
+const groupId = '123456789@g.us';
+const groupList = { id, groups: [{ id: groupId, name: 'Fictional group', approved: false }], approvedGroupIds: [] };
 const cases = [
+  ['GET', `${base}/${id}/groups`, undefined, groupList, 200],
+  ['POST', `${base}/${id}/groups/approve`, {groupId}, {id, groupId, approved: true}, 200],
+  ['POST', `${base}/${id}/groups/revoke`, {groupId}, {id, groupId, approved: false}, 200],
   ['GET', base, undefined, { accounts: [account], activeAccountId: id }, 200],
   ['POST', base, { label: account.label }, { account: { id, label: account.label } }, 201],
   ['GET', `${base}/${id}/status`, undefined, { account }, 200],
@@ -169,7 +174,12 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['selection rejects cross-site', 'POST', `${base}/${id}/select`, {}, {'sec-fetch-site': 'cross-site'}, 403],
     ['selection rejects extra fields', 'POST', `${base}/${id}/select`, {send: true}, {}, 400],
     ['selection rejects wrong origin', 'POST', `${base}/${id}/select`, {}, {origin: 'https://example.invalid'}, 403],
-    ['sending unavailable', 'POST', `${base}/${id}/send`, {}, {}, 404],
+    ['groups reject cross-site', 'GET', `${base}/${id}/groups`, undefined, {'sec-fetch-site': 'cross-site'}, 403],
+    ['groups reject invalid ID', 'POST', `${base}/${id}/groups/approve`, {groupId: '123@c.us'}, {}, 400],
+    ['groups reject extra fields', 'POST', `${base}/${id}/groups/revoke`, {groupId, send: true}, {}, 400],
+    ['groups reject wrong origin', 'POST', `${base}/${id}/groups/approve`, {groupId}, {origin: 'https://example.invalid'}, 403],
+    ['groups reject unknown permission', 'POST', `${base}/${id}/groups/send`, {groupId}, {}, 404],
+    ['sending unavailable' , 'POST', `${base}/${id}/send`, {}, {}, 404],
   ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
   for (const [name, value, method, endpoint, body, status] of [
     ['malformed response', {status: 200, body: '{'}, 'GET', base, undefined, 503],
@@ -191,7 +201,17 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
       try { await check("POST", `${base}/${id}/select`, {}, 503, {forwarded: 1, expected: {error: "Account operation outcome unverified. Refresh account status before retrying."}}); } finally { reply = null; }
     });
   }
-  await t.test('QR not available', async () => {
+  for (const invalid of [{...groupList, id: '11234567-89ab-4cde-8123-456789abcdef'}, {...groupList, groups: [{...groupList.groups[0], approved: true}]}, {...groupList, groups: [groupList.groups[0], groupList.groups[0]]}, {...groupList, groups: [{...groupList.groups[0], participants: []}]}]) {
+    await t.test('groups reject invalid response', async () => {
+      reply = {status: 200, body: JSON.stringify(invalid)};
+      try { await check('GET', `${base}/${id}/groups`, undefined, 503, {forwarded: 1}); } finally { reply = null; }
+    });
+  }
+  await t.test('group mutation rejects wrong identity', async () => {
+    reply = {status: 200, body: JSON.stringify({id, groupId: '999@g.us', approved: true})};
+    try { await check('POST', `${base}/${id}/groups/approve`, {groupId}, 503, {forwarded: 1}); } finally { reply = null; }
+  });
+  await t.test('QR not available' , async () => {
     reply = {status: 200, body: JSON.stringify({qrAvailable: false, qr: null})};
     try { await check('GET', `${base}/${id}/qr`, undefined, 200, {forwarded: 1, expected: {qrAvailable: false, qr: null}}); } finally { reply = null; }
   });
