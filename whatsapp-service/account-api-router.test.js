@@ -756,3 +756,24 @@ test("failed or stale membership reads do not approve groups or expose errors", 
     assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 503);
     assert.deepEqual(accountManager.get(a).approvedGroups, []);
 });
+
+test("delivery preparation endpoint is authenticated, account-specific and never sends", async t => {
+    const { request, clients, accountManager, a, b } = await groupFixture(t);
+    const body = { groupId: "123@g.us" };
+    const route = `/${a}/delivery/prepare`;
+    assert.equal((await request("POST", route, body, null)).status, 401);
+    assert.equal((await request("POST", route, { ...body, approved: true })).status, 400);
+    await request("POST", `/${a}/select`);
+    assert.equal((await request("POST", route, body)).status, 403);
+    assert.equal((await request("POST", `/${a}/groups/approve`, body)).status, 200);
+    const result = await request("POST", route, body);
+    assert.equal(result.status, 200);
+    assert.equal(result.cacheControl, "no-store");
+    assert.deepEqual(result.body, { id: a, groupId: body.groupId, eligible: true, deliveryEnabled: false });
+    await request("POST", `/${b}/select`);
+    assert.equal((await request("POST", route, body)).status, 403);
+    await request("POST", `/${a}/select`);
+    clients.get(a).getChats = async () => [];
+    assert.equal((await request("POST", route, body)).status, 403);
+    assert.deepEqual(accountManager.get(a).approvedGroups, [body.groupId]);
+});

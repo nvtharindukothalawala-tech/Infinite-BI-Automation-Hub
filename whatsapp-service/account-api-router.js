@@ -5,6 +5,7 @@ const QRCode = require("qrcode");
 const { createAccountApiAuth } = require("./account-api-auth");
 
 const { validGroupId } = require("./account-registry");
+const { checkReportDestination } = require("./delivery-preflight");
 
 const UUID_PATTERN =
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -226,6 +227,24 @@ function createAccountApiRouter({
 
     router.post("/:id/groups/approve", requireAccount, groupPayload, changeGroupApproval(true));
     router.post("/:id/groups/revoke", requireAccount, groupPayload, changeGroupApproval(false));
+
+    // Preflight only: delivery remains disabled in V2 mode.
+    const testGroupIds = new Set(String(process.env.WHATSAPP_ALLOWED_TEST_GROUPS || "")
+        .split(",").map(value => value.trim()).filter(validGroupId));
+    router.post("/:id/delivery/prepare", requireAccount, groupPayload, async (req, res) => {
+        const { id } = req.params;
+        if (permissionOperations.has(id)) {
+            return res.status(409).json({ error: "Account operation conflict" });
+        }
+        permissionOperations.add(id);
+        try {
+            const result = await checkReportDestination({ accountManager, clientManager,
+                testGroupIds, id, groupId: req.body.groupId });
+            return res.status(result.status).json(result.body);
+        } finally {
+            permissionOperations.delete(id);
+        }
+    });
 
     router.post(
         "/:id/connect",
