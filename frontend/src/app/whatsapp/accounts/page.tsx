@@ -23,6 +23,13 @@ const qrImageSchema = z.discriminatedUnion("qrAvailable", [
 ]);
 type QRPanel = { id: string; image: string | null; pending: boolean; message: string };
 const selectionSchema = z.object({ activeAccount: publicAccount }).strict();
+const groupIdentity = z.string().max(100).regex(/^[0-9]+(?:-[0-9]+)?@g\.us$/).refine(value => !/\s/.test(value));
+const groupListSchema = z.object({ id: identity, groups: z.array(z.object({ id: groupIdentity, name: z.string().min(1).max(256).refine(name => Boolean(name.trim())), approved: z.boolean() }).strict()).max(1000), approvedGroupIds: z.array(groupIdentity).max(1000) }).strict().refine(value => {
+  const approved = new Set(value.approvedGroupIds);
+  return approved.size === value.approvedGroupIds.length && new Set(value.groups.map(group => group.id)).size === value.groups.length && value.groups.every(group => group.approved === approved.has(group.id));
+});
+const groupPermissionSchema = z.object({ id: identity, groupId: groupIdentity, approved: z.boolean() }).strict();
+type GroupList = z.infer<typeof groupListSchema>;
 const createSchema = z.object({ account: publicAccount }).strict();
 const statusSchema = z.object({ account: accountSchema }).strict();
 const statusDisplay: Record<z.infer<typeof accountSchema>["status"], { label: string; color: string }> = {
@@ -57,6 +64,10 @@ export default function WhatsAppAccountsPage() {
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selectionReview, setSelectionReview] = useState(false);
+  const [groupData, setGroupData] = useState<GroupList | null>(null);
+  const [groupBusy, setGroupBusy] = useState(false);
+  const [groupMessage, setGroupMessage] = useState("");
+  const [groupReview, setGroupReview] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [formOpen, setFormOpen] = useState(false);
@@ -105,6 +116,7 @@ export default function WhatsAppAccountsPage() {
   function showQR(id: string) {
     if (!accounts?.some(a => a.id === id) || lock.current || requestRef.current || uncertain || selectionReview || reviewRequired.current.has(id) || operations.current.get(id) === "disconnect") return;
     closeQR();
+    setGroupData(previous => previous?.id === id ? null : previous);
     const controller = new AbortController();
     qrRequest.current = controller;
     qrTarget.current = id;
@@ -198,6 +210,8 @@ export default function WhatsAppAccountsPage() {
   const refresh = useCallback(async () => {
     if (lock.current || operations.current.size) return;
     closeQR();
+    setGroupData(null);
+    setGroupMessage("");
     requestRef.current?.abort();
     cancelStatusRequests();
     setRowChecks({});
@@ -244,6 +258,7 @@ export default function WhatsAppAccountsPage() {
 
   async function refreshStatus(id: string) {
     if (lock.current || requestRef.current || loading || !accounts?.some(a => a.id === id) || statusRequests.current.has(id)) return;
+    setGroupData(previous => previous?.id === id ? null : previous);
     const controller = new AbortController();
     statusRequests.current.set(id, controller);
     const current = () => mounted.current && !controller.signal.aborted && statusRequests.current.get(id) === controller;
@@ -278,6 +293,7 @@ export default function WhatsAppAccountsPage() {
     const account = accounts?.find(item => item.id === id);
     if (!account || lock.current || requestRef.current || loading || uncertain || selectionReview || operations.current.has(id) || reviewRequired.current.has(id) || statusRequests.current.has(id) || rowChecks[id]?.error || !allowedAction(account, action)) return;
     if (qrTarget.current === id) closeQR();
+    setGroupData(previous => previous?.id === id ? null : previous);
     operations.current.set(id, action);
     setOperationStates(previous => ({ ...previous, [id]: { action, pending: true, review: false, message: `${actionLabels[action]} in progress…` } }));
     let message = "Operation outcome unverified. Refresh status and review before retrying.";
@@ -334,6 +350,8 @@ export default function WhatsAppAccountsPage() {
   async function selectAccount(id: string) {
     if (lock.current || requestRef.current || loading || uncertain || selectionReview || operations.current.size || reviewRequired.current.size || qrTarget.current || statusRequests.current.size || !accounts?.some(a => a.id === id) || activeAccountId === id) return;
     lock.current = true;
+    setGroupData(null);
+    setGroupMessage("");
     setSelecting(true);
     setSaving(true);
     setError("");
@@ -408,10 +426,68 @@ export default function WhatsAppAccountsPage() {
     }
   }
 
+  function canManageGroups(id: string) {
+    const account = accounts?.find(item => item.id === id);
+    return activeAccountId === id && account?.connected && account.authenticated && !account.initializing &&
+      !lock.current && !requestRef.current && !loading && !uncertain && !selectionReview &&
+      !operations.current.size && !reviewRequired.current.size && !statusRequests.current.size && !qrTarget.current && !rowChecks[id]?.error;
+  }
+
+  async function refreshGroups(id: string) {
+    if (!canManageGroups(id)) return;
+    lock.current = true;
+    setSaving(true);
+    setGroupBusy(true);
+    setGroupData(null);
+    setGroupMessage("");
+    try {
+      const response = await fetch(`${endpoint}/${id}/groups`, { headers: requestHeaders, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(35000) });
+      if (response.status !== 200) throw new Error("Groups unavailable");
+      const result = groupListSchema.parse(await response.json());
+      if (result.id !== id) throw new Error("Identity mismatch");
+      if (mounted.current) setGroupData(result);
+    } catch {
+      if (mounted.current) setGroupMessage("Groups unavailable. Refresh account status or try again.");
+    } finally {
+      lock.current = false;
+      if (mounted.current) { setSaving(false); setGroupBusy(false); }
+    }
+  }
+
+  async function changeGroup(id: string, groupId: string, approved: boolean) {
+    if (!canManageGroups(id) || groupReview[id] || groupData?.id !== id || !groupIdentity.safeParse(groupId).success) return;
+    if (approved ? !groupData.groups.some(group => group.id === groupId && !group.approved) : !groupData.approvedGroupIds.includes(groupId)) return;
+    lock.current = true;
+    setSaving(true);
+    setGroupBusy(true);
+    setGroupMessage("");
+    setGroupData(null);
+    try {
+      const response = await fetch(`${endpoint}/${id}/groups/${approved ? "approve" : "revoke"}`, {
+        method: "POST", headers: { ...requestHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ groupId }),
+        cache: "no-store", redirect: "error", signal: AbortSignal.timeout(40000),
+      });
+      if (response.status !== 200) throw new Error("Permission unverified");
+      const result = groupPermissionSchema.parse(await response.json());
+      if (result.id !== id || result.groupId !== groupId || result.approved !== approved) throw new Error("Permission mismatch");
+      if (mounted.current) setGroupMessage("Permission saved. Refresh groups to view current permissions.");
+    } catch {
+      if (mounted.current) {
+        setGroupReview(previous => ({ ...previous, [id]: true }));
+        setGroupMessage("Permission outcome unverified. Refresh groups and review before another change.");
+      }
+    } finally {
+      lock.current = false;
+      if (mounted.current) { setSaving(false); setGroupBusy(false); }
+    }
+  }
+
   const operationPending = Object.values(operationStates).some(item => item.pending);
   const blocked = loading || saving || operationPending || accounts === null || uncertain || selectionReview;
   const selectionBlocked = blocked || Boolean(qrPanel) || Object.values(rowChecks).some(check => check.pending) || Object.values(operationStates).some(state => state.review);
   const activeAccount = accounts?.find(account => account.id === activeAccountId);
+  const currentGroups = groupData?.id === activeAccountId ? groupData : null;
+  const groupBlocked = selectionBlocked || !activeAccount?.connected || !activeAccount.authenticated || activeAccount.initializing || Boolean(rowChecks[activeAccount.id]?.error);
   return (
     <div className="min-h-screen bg-slate-100 text-slate-900">
       <header className="flex flex-wrap items-center justify-between gap-3 bg-[#102b50] px-5 py-3 text-white">
@@ -466,6 +542,28 @@ export default function WhatsAppAccountsPage() {
           <p className="mt-2 font-bold">{accounts === null ? "Unavailable" : activeAccount?.label ?? "No active account"}</p>
           {activeAccount && <p className="text-sm text-slate-600">{statusDisplay[activeAccount.status].label}</p>}
           <p className="mt-1 text-xs text-slate-600">Selection does not connect, disconnect or authorize message delivery. Refresh to check the saved selection.</p>
+        </section>
+        <section aria-labelledby="group-management-heading" className="space-y-3 rounded-xl border border-blue-100 bg-white p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div><h2 id="group-management-heading" className="font-bold">WhatsApp Group Management</h2>
+              <p className="text-sm text-slate-600">Permissions for {activeAccount?.label ?? "the active account"}. Message delivery remains disabled.</p></div>
+            <button type="button" disabled={groupBlocked} onClick={() => { if (activeAccount) void refreshGroups(activeAccount.id); }} className="rounded-lg border border-blue-300 px-3 py-2 text-sm font-semibold text-blue-700 disabled:opacity-40">Refresh groups</button>
+          </div>
+          {!activeAccount?.connected && <p className="text-sm text-slate-600">Select and connect an account to retrieve its groups.</p>}
+          {groupBusy && <p role="status" className="text-sm">Group operation in progress…</p>}
+          {groupMessage && <p role="status" className="text-sm text-slate-700">{groupMessage}</p>}
+          {activeAccount && groupReview[activeAccount.id] && <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+            Refresh groups and review the saved permissions before another change.
+            <button type="button" disabled={groupBlocked || !currentGroups} onClick={() => setGroupReview(previous => ({ ...previous, [activeAccount.id]: false }))} className="ml-2 rounded border border-amber-400 px-2 py-1 disabled:opacity-40">I reviewed the refreshed groups</button>
+          </div>}
+          {currentGroups && activeAccount && <>
+            <p className="text-sm text-slate-600">Available groups: {currentGroups.groups.length} · Saved approvals: {currentGroups.approvedGroupIds.length}</p>
+            <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead className="bg-slate-100"><tr><th className="p-2">Group name</th><th className="p-2">Permission</th><th className="p-2">Action</th></tr></thead><tbody>
+              {currentGroups.groups.map(group => <tr key={group.id} className="border-b border-slate-100"><td className="break-all p-2">{group.name}<span className="block text-xs text-slate-500">{group.id}</span></td><td className="p-2">{group.approved ? "Approved" : "Not approved"}</td><td className="p-2"><button type="button" aria-label={`${group.approved ? "Revoke" : "Approve"} ${group.name} (${group.id})`} disabled={groupBlocked || groupReview[activeAccount.id]} onClick={() => void changeGroup(activeAccount.id, group.id, !group.approved)} className="rounded-lg border border-blue-300 px-3 py-2 text-blue-700 disabled:opacity-40">{group.approved ? "Revoke" : "Approve"}</button></td></tr>)}
+              {currentGroups.approvedGroupIds.filter(id => !currentGroups.groups.some(group => group.id === id)).map(id => <tr key={id} className="border-b border-slate-100"><td className="break-all p-2">Unavailable group ({id})</td><td className="p-2">Saved approval</td><td className="p-2"><button type="button" disabled={groupBlocked || groupReview[activeAccount.id]} onClick={() => void changeGroup(activeAccount.id, id, false)} className="rounded-lg border border-red-300 px-3 py-2 text-red-700 disabled:opacity-40">Revoke</button></td></tr>)}
+            </tbody></table></div>
+            {!currentGroups.groups.length && !currentGroups.approvedGroupIds.length && <p className="text-sm text-slate-600">No groups found.</p>}
+          </>}
         </section>
         {qrPanel && (
           <section aria-labelledby="qr-heading" className="space-y-3 rounded-xl border border-blue-200 bg-white p-4">
