@@ -4,6 +4,8 @@
     #sessions = new Map();
     #initializeTimeoutMs;
     #shuttingDown = false;
+    #reportAuthorization;
+    #reportMediaFactory;
 
     constructor(accountManager, clientFactory, options = {}) {
         if (typeof clientFactory !== "function") {
@@ -23,6 +25,9 @@
         this.#accounts = accountManager;
         this.#factory = clientFactory;
         this.#initializeTimeoutMs = timeout;
+        // No production caller supplies these capabilities in Phase 12D.4A.
+        this.#reportAuthorization = options.reportAuthorization;
+        this.#reportMediaFactory = options.reportMediaFactory;
     }
 
     getStatus(id) {
@@ -106,6 +111,50 @@
             throw new Error("Account groups unavailable.");
         } finally {
             session.groupRead = false;
+        }
+    }
+
+    // Internal transport only; no HTTP route or production authorization is wired.
+    // The caller must hold a durable, account-independent delivery reservation.
+    async sendReportImage(id, { groupId, png, caption, reservationKey, approved, sourceConfirmed }) {
+        const denied = () => ({ status: "REJECTED", actualSent: false });
+        const uncertain = () => ({ status: "REVIEW_REQUIRED", actualSent: false });
+        if (typeof this.#reportAuthorization !== "function" || typeof this.#reportMediaFactory !== "function" ||
+            approved !== true || sourceConfirmed !== true ||
+            typeof groupId !== "string" || groupId.length > 100 || !/^[0-9]+(?:-[0-9]+)?@g\.us$/.test(groupId) ||
+            typeof reservationKey !== "string" || !reservationKey.trim() || reservationKey.length > 400 ||
+            typeof caption !== "string" || !caption.trim() || caption.length > 500 ||
+            !Buffer.isBuffer(png) || png.length <= 8 || png.length > 10 * 1024 * 1024 ||
+            !png.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) return denied();
+        const image = Buffer.from(png);
+        const session = this.#sessions.get(id);
+        const ready = () => !this.#shuttingDown && session && this.#sessions.get(id) === session &&
+            !session.initializing && !session.stopping && !session.timedOut &&
+            session.authenticated && session.status === "ready";
+        const allowed = () => ready() && this.#accounts.getActive()?.id === id &&
+            this.#accounts.get(id).approvedGroups.includes(groupId) &&
+            !String(process.env.WHATSAPP_ALLOWED_TEST_GROUPS || "").split(",").map(v => v.trim()).includes(groupId) &&
+            this.#reportAuthorization({ id, groupId, reservationKey }) === true;
+        if (!session || session.dispatching || session.groupRead) return denied();
+        session.dispatching = true;
+        let attempted = false;
+        try {
+            if (!allowed()) return denied();
+            const groups = await this.listGroups(id);
+            const group = groups.find(item => item.id === groupId);
+            if (!group || !group.name.trim() || ["test", "(unnamed group)"].includes(group.name.trim().toLowerCase())) return denied();
+            const media = this.#reportMediaFactory("image/png", image.toString("base64"), "daily-revenue-report.png");
+            if (!media || typeof media.then === "function" || !allowed()) return denied();
+            attempted = true;
+            const message = await session.client.sendMessage(groupId, media, { caption: caption.trim() });
+            const messageId = message?.id?._serialized;
+            if (typeof messageId !== "string" || !messageId.trim() || messageId.length > 512 ||
+                message?.fromMe !== true || message?.to !== groupId) return uncertain();
+            return { status: "SENT", actualSent: true, messageId };
+        } catch {
+            return attempted ? uncertain() : denied();
+        } finally {
+            session.dispatching = false;
         }
     }
 
@@ -254,7 +303,7 @@
             return this.getStatus(id);
         }
 
-        if (session.initializing || session.stopping || session.groupRead) {
+        if (session.initializing || session.stopping || session.groupRead || session.dispatching) {
             throw new Error(
                 "Client operation already in progress."
             );
