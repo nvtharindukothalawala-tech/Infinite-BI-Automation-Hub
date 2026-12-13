@@ -19,7 +19,11 @@ const flags = ['WHATSAPP_GATEWAY_ENABLED', 'WHATSAPP_DEV_SEND_ENABLED', 'WHATSAP
 const pngFixture = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAQAAAABbAUdZAAAAEUlEQVR4nGP8z8DAwMQwaAkAswEBPxOv44gAAAAASUVORK5CYII=';
 const groupId = '123456789@g.us';
 const groupList = { id, groups: [{ id: groupId, name: 'Fictional group', approved: false }], approvedGroupIds: [] };
+const preparePath = `${base}/${id}/report-prepare`;
+const prepareInput = { report_date: '2026-12-13', batch_id: 'fictional-batch', group_id: groupId, caption: 'Fictional report', approved: true, source_confirmed: true };
+const prepareResult = { id, group_id: groupId, batch_id: prepareInput.batch_id, preparation_status: 'READY_FOR_REVIEW', delivery_enabled: false, actual_sent: false };
 const cases = [
+  ['POST', preparePath, prepareInput, prepareResult, 200],
   ['GET', `${base}/${id}/groups`, undefined, groupList, 200],
   ['POST', `${base}/${id}/groups/approve`, {groupId}, {id, groupId, approved: true}, 200],
   ['POST', `${base}/${id}/groups/revoke`, {groupId}, {id, groupId, approved: false}, 200],
@@ -111,7 +115,7 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     const probe = createServer();
     await listen(probe, 3000);
     await close(probe);
-    const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', INFINITE_API_BASE_URL: 'http://127.0.0.1:8000', INFINITE_RUNTIME_PROFILE: 'local', INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true', WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: 'fictional-unused-token-' + 'b'.repeat(32), ...Object.fromEntries(flags.map(key => [key, 'false'])), ...overrides };
+    const env = { ...process.env, NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1', INFINITE_API_BASE_URL: 'http://127.0.0.1:8000', INFINITE_RUNTIME_PROFILE: 'local', INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true', INFINITE_LOCAL_REPORTING_ENABLED: 'true', WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: 'fictional-unused-token-' + 'b'.repeat(32), ...Object.fromEntries(flags.map(key => [key, 'false'])), ...overrides };
     delete env.NODE_OPTIONS;
     child = spawn(process.execPath, [path.join(root, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '--hostname', '127.0.0.1', '--port', '3000'], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let output = '';
@@ -239,7 +243,47 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     reply = {status: 200, body: JSON.stringify(payload)};
     try { await check('GET', `${base}/${id}/qr-image`, undefined, status, {forwarded: 1, expected: status === 200 ? payload : {error: 'Account service unavailable.'}}); } finally { reply = null; }
   });
+  for (const [name, method, endpoint, body, headers, status] of [
+    ['preparation rejects GET', 'GET', preparePath, undefined, {}, 404],
+    ['preparation rejects cross-site', 'POST', preparePath, prepareInput, {'sec-fetch-site': 'cross-site'}, 403],
+    ['preparation rejects wrong origin', 'POST', preparePath, prepareInput, {origin: 'https://example.invalid'}, 403],
+    ['preparation requires request header', 'POST', preparePath, prepareInput, {'x-import-request': ''}, 403],
+    ['preparation rejects query', 'POST', preparePath + '?send=true', prepareInput, {}, 403],
+    ['preparation rejects invalid account', 'POST', `${base}/invalid/report-prepare`, prepareInput, {}, 400],
+    ['preparation requires recipient approval', 'POST', preparePath, {...prepareInput, approved: false}, {}, 400],
+    ['preparation requires source confirmation', 'POST', preparePath, {...prepareInput, source_confirmed: false}, {}, 400],
+    ['preparation rejects extra send flag', 'POST', preparePath, {...prepareInput, send: true}, {}, 400],
+    ['preparation rejects invalid date', 'POST', preparePath, {...prepareInput, report_date: '2026-02-30'}, {}, 400],
+    ['preparation rejects invalid destination', 'POST', preparePath, {...prepareInput, group_id: '123@c.us'}, {}, 400],
+    ['preparation rejects empty caption', 'POST', preparePath, {...prepareInput, caption: ' '}, {}, 400],
+    ['preparation rejects oversized body', 'POST', preparePath, {...prepareInput, caption: 'a'.repeat(5000)}, {}, 400],
+  ]) await t.test(name, () => check(method, endpoint, body, status, {headers}));
+  for (const status of ['ALREADY_SENT', 'REVIEW_REQUIRED']) await t.test(`preparation preserves ${status}`, async () => {
+    const expected = {...prepareResult, preparation_status: status};
+    reply = {status: 200, body: JSON.stringify(expected)};
+    try { await check('POST', preparePath, prepareInput, 200, {forwarded: 1, expected}); } finally { reply = null; }
+  });
+  for (const [name, changes] of [
+    ['wrong account', {id: '11234567-89ab-4cde-8123-456789abcdef'}],
+    ['wrong group', {group_id: '999@g.us'}],
+    ['wrong batch', {batch_id: 'wrong'}],
+    ['live enabled', {delivery_enabled: true}],
+    ['actual sent', {actual_sent: true}],
+    ['unknown status', {preparation_status: 'SENT'}],
+    ['private field', {secret: token}],
+  ]) await t.test(`preparation rejects ${name}`, async () => {
+    reply = {status: 200, body: JSON.stringify({...prepareResult, ...changes})};
+    try { await check('POST', preparePath, prepareInput, 503, {forwarded: 1}); } finally { reply = null; }
+  });
+  for (const status of [403, 409, 503]) await t.test(`preparation handles backend ${status} without retry`, async () => {
+    reply = {status, body: token};
+    try { await check('POST', preparePath, prepareInput, status, {forwarded: 1}); } finally { reply = null; }
+  });
   await stop();
+  await t.test('preparation rejects disabled local reporting', async () => {
+    await start({INFINITE_LOCAL_REPORTING_ENABLED: 'false'});
+    try { await check('POST', preparePath, prepareInput, 403); } finally { await stop(); }
+  });
   for (const [name, overrides] of [
     ['disabled V2 mode', {WHATSAPP_V2_ACCOUNT_MODE: 'false'}],
     ['untrusted workstation', {INFINITE_TRUSTED_WORKSTATION_MODE: 'false'}],
@@ -247,6 +291,6 @@ test('compiled Next.js account API runtime', { timeout: 180000 }, async t => {
     ['isolated profile', {INFINITE_RUNTIME_PROFILE: 'isolated', INFINITE_API_BASE_URL: 'http://127.0.0.1:8001'}],
   ]) await t.test(name, async () => {
     await start(overrides);
-    try { await check('GET', base, undefined, 403); await check('GET', `${base}/${id}/qr`, undefined, 403); await check('GET', `${base}/${id}/qr-image`, undefined, 403); } finally { await stop(); }
+    try { await check('GET', base, undefined, 403); await check('GET', `${base}/${id}/qr`, undefined, 403); await check('GET', `${base}/${id}/qr-image`, undefined, 403); await check('POST', preparePath, prepareInput, 403); } finally { await stop(); }
   });
 });
