@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import { createRequire } from 'node:module';
 import { randomBytes } from 'node:crypto';
 
 const frontend = fileURLToPath(new URL('../', import.meta.url));
@@ -28,6 +29,7 @@ for (const key of Object.keys(env)) {
 Object.assign(env, Object.fromEntries(flags.map(key => [key, 'false'])), {
   NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1',
   INFINITE_LOCAL_REPORTING_ENABLED: 'true',
+  WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'true',
   INFINITE_API_BASE_URL: backend, INFINITE_RUNTIME_PROFILE: 'local',
   INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true',
   WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: internal,
@@ -75,7 +77,7 @@ async function start(t, executable, args, cwd, ready) {
   throw new Error('Test process readiness not confirmed');
 }
 
-// Only the WhatsApp HTTP service is simulated. No Chrome, account store or delivery API is started.
+// The WhatsApp HTTP listener is fictional; the delivery handler, claim provider and scope are real. No Chrome or WhatsApp client is started.
 test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 180000 }, async t => {
   const python = process.env.IBV_TEST_PYTHON;
   assert.ok(python && path.isAbsolute(python) && existsSync(python), 'Set IBV_TEST_PYTHON to the project virtual environment Python executable');
@@ -99,6 +101,32 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   let connected = false;
   let reply = null;
   const account = () => ({ id, label, status: connected ? 'ready' : 'disconnected', connected, authenticated: connected, qrReady: false, initializing: false });
+  const require = createRequire(import.meta.url);
+  const {createDeliveryHandler} = require(path.join(root, 'whatsapp-service/account-delivery-endpoint.js'));
+  const {createClaimProvider} = require(path.join(root, 'whatsapp-service/account-delivery-claim-provider.js'));
+  const {createClaimScope} = require(path.join(root, 'whatsapp-service/account-delivery-scope.js'));
+  const {readV2ReportDeliveryMode} = require(path.join(root, 'whatsapp-service/v2-report-delivery-mode.js'));
+  const readMode = () => readV2ReportDeliveryMode(env);
+  const claimDelivery = createClaimProvider({env});
+  const scope = createClaimScope({readMode});
+  let simulatedSends = 0;
+  let receiptMode = 'success';
+  const claimedTickets = [];
+  const fakeManager = {async sendReportImage(accountId, input) {
+    assert.equal(accountId, id);
+    assert.equal(input.groupId, groupId);
+    assert.equal(input.approved, true);
+    assert.equal(input.sourceConfirmed, true);
+    assert.equal(input.caption, prep.caption);
+    assert.deepEqual(input.png, Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]), Buffer.from('fictional archive')]));
+    assert.equal(scope.authorize({id: accountId, groupId, reservationKey: input.reservationKey}), true);
+    assert.equal(approved && connected && activeAccountId === id, true);
+    simulatedSends++;
+    if (receiptMode === 'throw') throw new Error('Fictional transport failure');
+    return {status: 'SENT', actualSent: true, messageId: 'fictional-message'};
+  }};
+  const handler = createDeliveryHandler({clientManager: fakeManager, readMode, claimDelivery,
+    dispatchClaim: (accountId, input) => scope.dispatch(fakeManager, accountId, input)});
   const service = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -127,6 +155,13 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
     if (registered && req.method === 'POST' && req.url === `${base}/${id}/delivery/prepare`) {
       if (!approved || activeAccountId !== id || !connected || JSON.parse(Buffer.concat(chunks).toString()).groupId !== groupId) return send(403, {error: 'Denied'});
       return send(200, {id, groupId, eligible: true, deliveryEnabled: false});
+    }
+    if (registered && req.method === 'POST' && req.url === `${base}/${id}/delivery/send`) {
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      claimedTickets.push(body.ticket);
+      if (receiptMode === 'unclaimed') return send(200, {id, groupId, status: 'SENT', actualSent: true, messageId: 'fictional-forged'});
+      const response = {status(code) {return {json(data) {return send(code, data);}};}};
+      return handler({params: {id}, body, is: type => req.headers['content-type'] === type}, response);
     }
     if (registered && req.method === 'POST') {
       for (const action of ['connect', 'disconnect', 'reconnect']) {
@@ -267,7 +302,7 @@ uvicorn.run(app, host="127.0.0.1", port=8000, proxy_headers=False)
       assert.equal(call.apiKey, undefined);
       assert.deepEqual(JSON.parse(call.body), {groupId: body.group_id});
     }
-    if (preparationStatus) assert.deepEqual(JSON.parse(text), {id, group_id: body.group_id, batch_id: body.batch_id, preparation_status: preparationStatus, delivery_enabled: false, actual_sent: false});
+    if (preparationStatus) assert.deepEqual(JSON.parse(text), {id, group_id: body.group_id, batch_id: body.batch_id, preparation_status: preparationStatus, delivery_enabled: false, actual_sent: false, delivery_configured: preparationStatus === "READY_FOR_REVIEW"});
   }
   await t.test('preparation denies revoked destination', () => checkPrep(prep, 403, 1));
   await t.test('restore fictional approval for preparation', () => check('POST', `${base}/${id}/groups/approve`, {groupId}, 200, 1, {id, groupId, approved: true}));
@@ -285,6 +320,55 @@ uvicorn.run(app, host="127.0.0.1", port=8000, proxy_headers=False)
   await t.test('preparation rejects upstream failure without retry', async () => {
     reply = {status: 503, body: {error: internal}};
     try { await checkPrep(prep, 503, 1); } finally { reply = null; }
+  });
+  async function checkSend(body, expected, status = 200, overrides = {}) {
+    const response = await fetch(`${origin}${base}/${id}/report-send`, {
+      method: 'POST', headers: {'sec-fetch-site': 'same-origin', 'x-import-request': '1', origin, 'content-type': 'application/json', ...overrides},
+      body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(150000),
+    });
+    const text = await response.text();
+    assert.equal(response.status, status, text);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.ok(!text.includes(token) && !text.includes(internal));
+    for (const ticket of claimedTickets) assert.ok(!text.includes(ticket));
+    if (expected) assert.deepEqual(JSON.parse(text), {id, group_id: body.group_id, batch_id: body.batch_id, delivery_status: expected, actual_sent: expected === 'SENT'});
+  }
+  await t.test('delivery rejects missing manual approval before service calls', async () => {
+    const before = calls.length;
+    await checkSend({...prep, approved: false}, null, 400);
+    assert.equal(calls.length, before);
+  });
+  await t.test('delivery consumes durable ticket through real callback and records simulated receipt', async () => {
+    await checkSend(prep, 'SENT');
+    assert.equal(simulatedSends, 1);
+    assert.equal(claimedTickets.length, 1);
+    assert.equal(await claimDelivery({id, groupId, ticket: claimedTickets[0]}), null);
+    await checkPrep(prep, 200, 1, 'ALREADY_SENT');
+    await checkSend(prep, 'ALREADY_SENT');
+    assert.equal(simulatedSends, 1);
+    assert.equal(claimedTickets.length, 1);
+  });
+  await t.test('claimed transport failure remains blocked without retry', async () => {
+    receiptMode = 'throw';
+    const body = {...prep, report_date: '2026-12-10'};
+    await checkSend(body, 'REVIEW_REQUIRED');
+    assert.equal(simulatedSends, 2);
+    assert.equal(claimedTickets.length, 2);
+    await checkPrep(body, 200, 1, 'REVIEW_REQUIRED');
+    await checkSend(body, 'REVIEW_REQUIRED');
+    assert.equal(simulatedSends, 2);
+    assert.equal(claimedTickets.length, 2);
+  });
+  await t.test('forged receipt without durable claim never reports success', async () => {
+    receiptMode = 'unclaimed';
+    const body = {...prep, report_date: '2026-12-09'};
+    await checkSend(body, 'REVIEW_REQUIRED');
+    assert.equal(simulatedSends, 2);
+    assert.equal(claimedTickets.length, 3);
+    await checkPrep(body, 200, 1, 'REVIEW_REQUIRED');
+    await checkSend(body, 'REVIEW_REQUIRED');
+    assert.equal(claimedTickets.length, 3);
+    assert.equal(await claimDelivery({id, groupId, ticket: claimedTickets[2]}), null);
   });
   await t.test('sending unavailable'  , () => check('POST', `${base}/${id}/send`, {}, 404, 0));
   await t.test('duplicate registration conflict', () => check('POST', base, { label }, 409, 1));
