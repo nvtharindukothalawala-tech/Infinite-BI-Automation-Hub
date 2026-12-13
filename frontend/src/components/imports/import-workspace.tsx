@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { InlineHistory } from "./inline-history";
 import { HistoricalClosingManagement } from "./historical-closing-management";
 import { DeliveryHistory } from "./delivery-history";
+import { AccountReportPreparation } from "./account-report-preparation";
 
 import {
   FileSpreadsheet,
@@ -858,6 +859,7 @@ export function ImportWorkspace({
               {!reviewOnly && !reportSendingEnabled && <p className="text-xs text-slate-500">Direct report sending is disabled. Manual sharing remains available.</p>}
               {whatsappConnected && !reportGroups.length && <p className="text-xs text-slate-500">No company-approved report destinations configured.</p>}
               <div className="space-y-1 border-t border-slate-200 pt-3"><h3 className="text-sm font-semibold">Delivery activity</h3>{groups.length ? groups.map(group=><div key={group} className="flex justify-between gap-2 text-xs"><span className="break-all">{groupNames[group]}</span><span className="text-right text-slate-500">{deliveryResults[group] || "Ready"}</span></div>):<p className="text-xs text-slate-500">No destinations selected.</p>}</div>
+              {!reviewOnly && execution && !previewFailed && <AccountReportPreparation key={`${execution.report_date}:${execution.batch_id}`} reportDate={execution.report_date} batchId={execution.batch_id} disabled={busy || executing || deliveryTesting || outcomeUnknown}/>}
               <DeliveryHistory refreshKey={deliveryHistoryVersion} />
               {!reviewOnly && execution && files.sales && files.returns && <DemoWhatsAppShare key={execution.batch_id} execution={execution} sales={files.sales} returns={files.returns} deliveryBusy={deliveryTesting}/>}
             </section>

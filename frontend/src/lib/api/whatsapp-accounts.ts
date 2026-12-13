@@ -3,6 +3,7 @@ import "server-only";
 import { getLocalRuntime } from "@/lib/config/local-runtime";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { reportPrepareInput, reportPrepareResult } from "@/lib/schemas/account-report-preparation";
 
 const headers = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer" };
 const identity = z.string().regex(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
@@ -48,8 +49,8 @@ const groupPermissionSchema = z.object({ id: identity, groupId: groupIdentity, a
 const emptyInput = z.object({}).strict();
 const deliveryFlags = ["WHATSAPP_GATEWAY_ENABLED", "WHATSAPP_DEV_SEND_ENABLED", "WHATSAPP_REPORT_SEND_ENABLED", "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED", "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"];
 
-export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect" | "select" | "groups" | "groups/approve" | "groups/revoke";
-const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000, select: 20000, groups: 30000, "groups/approve": 35000, "groups/revoke": 20000 };
+export type AccountOperation = "list" | "create" | "status" | "qr" | "qr-image" | "connect" | "disconnect" | "reconnect" | "select" | "groups" | "groups/approve" | "groups/revoke" | "report-prepare";
+const timeouts: Record<AccountOperation, number> = { list: 15000, create: 20000, status: 15000, qr: 15000, "qr-image": 15000, connect: 210000, disconnect: 75000, reconnect: 270000, select: 20000, groups: 30000, "groups/approve": 35000, "groups/revoke": 20000, "report-prepare": 60000 };
 
 function fail(error: string, status: number) {
   return NextResponse.json({ error }, { status, headers });
@@ -79,6 +80,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, limit: numbe
 
 export async function handleAccountRequest(request: NextRequest, operation: AccountOperation, id?: string) {
   const post = operation !== "list" && operation !== "status" && operation !== "qr" && operation !== "qr-image" && operation !== "groups";
+  const preparation = operation === "report-prepare";
   const groupMutation = operation === "groups/approve" || operation === "groups/revoke";
   const uncertain = "Account operation outcome unverified. Refresh account status before retrying.";
   try {
@@ -97,17 +99,24 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
         request.nextUrl.search !== "") {
       return fail("Request rejected.", 403);
     }
+    if (preparation && process.env.INFINITE_LOCAL_REPORTING_ENABLED !== "true") return fail("Local reporting is disabled.", 403);
     const token = process.env.INFINITE_REPORT_API_TOKEN;
     if (!token || token.length < 32 || !/^[\x21-\x7e]+$/.test(token)) return fail("API authorization unavailable.", 503);
     const base = operation === "list" || operation === "create";
     if (base ? id !== undefined : !identity.safeParse(id).success) return fail("Invalid account ID.", 400);
     let payload: object | undefined;
     let groupId: string | undefined;
+    let batchId: string | undefined;
     if (post) {
       if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return fail("JSON required.", 415);
       try {
         const data: unknown = JSON.parse(await readBounded(request.body, 4096));
-        if (groupMutation) {
+        if (preparation) {
+          const parsed = reportPrepareInput.parse(data);
+          groupId = parsed.group_id;
+          batchId = parsed.batch_id;
+          payload = parsed;
+        } else if (groupMutation) {
           const parsed = groupInput.parse(data);
           groupId = parsed.groupId;
           payload = parsed;
@@ -128,7 +137,7 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
     if (!response.ok) {
       await response.body?.cancel();
       if ([400, 403, 404, 409, 422].includes(response.status)) return fail("Account request rejected.", response.status);
-      return fail(post ? uncertain : "Account service unavailable.", 503);
+      return fail(preparation ? "Report preparation unavailable. Refresh and review the destination." : post ? uncertain : "Account service unavailable.", 503);
     }
     if (response.status !== (operation === "create" ? 201 : 200)) throw new Error("Invalid response status");
     const data: unknown = JSON.parse(await readBounded(response.body, 1024 * 1024));
@@ -145,6 +154,11 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
       if (result.id !== id) throw new Error("Account identity mismatch");
       return NextResponse.json(result, { headers });
     }
+    if (preparation) {
+      const result = reportPrepareResult.parse(data);
+      if (result.id !== id || result.group_id !== groupId || result.batch_id !== batchId) throw new Error("Report preparation identity mismatch");
+      return NextResponse.json(result, { headers });
+    }
     if (groupMutation) {
       const result = groupPermissionSchema.parse(data);
       if (result.id !== id || result.groupId !== groupId || result.approved !== (operation === "groups/approve")) throw new Error("Group permission mismatch");
@@ -159,6 +173,6 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
     if (result.account.id !== id) throw new Error("Account identity mismatch");
     return NextResponse.json(result, { headers });
   } catch {
-    return fail(post ? uncertain : "Account service unavailable.", 503);
+    return fail(preparation ? "Report preparation unavailable. Refresh and review the destination." : post ? uncertain : "Account service unavailable.", 503);
   }
 }
