@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { randomBytes } from 'node:crypto';
@@ -26,6 +27,7 @@ for (const key of Object.keys(env)) {
 }
 Object.assign(env, Object.fromEntries(flags.map(key => [key, 'false'])), {
   NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1',
+  INFINITE_LOCAL_REPORTING_ENABLED: 'true',
   INFINITE_API_BASE_URL: backend, INFINITE_RUNTIME_PROFILE: 'local',
   INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true',
   WHATSAPP_V2_ACCOUNT_MODE: 'true', WHATSAPP_INTERNAL_API_TOKEN: internal,
@@ -87,6 +89,10 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   const calls = [];
   const groupId = '123456789@g.us';
   let approved = false;
+  const reportDate = '2026-12-13';
+  const pendingDate = '2026-12-12';
+  const sentDate = '2026-12-11';
+  const prep = {report_date: reportDate, batch_id: 'fictional-batch', group_id: groupId, caption: 'Fictional report', approved: true, source_confirmed: true};
   const groups = () => ({id, groups: [{id: groupId, name: 'Fictional group', approved}], approvedGroupIds: approved ? [groupId] : []});
   let registered = false;
   let activeAccountId = null;
@@ -118,6 +124,10 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
       approved = req.url.endsWith('/approve');
       return send(200, {id, groupId, approved});
     }
+    if (registered && req.method === 'POST' && req.url === `${base}/${id}/delivery/prepare`) {
+      if (!approved || activeAccountId !== id || !connected || JSON.parse(Buffer.concat(chunks).toString()).groupId !== groupId) return send(403, {error: 'Denied'});
+      return send(200, {id, groupId, eligible: true, deliveryEnabled: false});
+    }
     if (registered && req.method === 'POST') {
       for (const action of ['connect', 'disconnect', 'reconnect']) {
         if (req.url === `${base}/${id}/${action}`) {
@@ -130,7 +140,46 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   });
   await listen(service, 3100);
   t.after(() => close(service));
-  await start(t, python, ['-m', 'uvicorn', 'backend.app.main:app', '--host', '127.0.0.1', '--port', '8000', '--no-proxy-headers'], root, /Uvicorn running on http:\/\/127\.0\.0\.1:8000/);
+  // The real FastAPI router and SQLite duplicate reader run against fictional archives only.
+  const scratch = mkdtempSync(path.join(tmpdir(), 'ibv-prep-chain-'));
+  const fixture = String.raw`
+import sys, hashlib
+from pathlib import Path
+from dataclasses import replace
+from datetime import date
+from backend.app.main import app
+from backend.app.routers import whatsapp as api
+from src.whatsapp_gateway import reserve_live_delivery, connect_log_db
+import uvicorn
+
+config = replace(api.WhatsAppGatewayConfig.from_env(), db_path=Path(sys.argv[1]) / "fictional.db")
+api.WhatsAppGatewayConfig = type("FixtureConfig", (), {"from_env": staticmethod(lambda: config)})
+png = b"\x89PNG\r\n\x1a\nfictional archive"
+manifest = {"status": "COMPLETED", "completed_at_utc": api.utc_now().isoformat()}
+api.get_report_context = lambda report_date: (None, manifest, {"batch_id": "fictional-batch", "run_id": 123})
+api.get_report_file = lambda *args: {"batch_id": "fictional-batch", "content": png, "sha256": hashlib.sha256(png).hexdigest()}
+def deny_dispatch(**kwargs):
+    raise AssertionError("Dispatch is forbidden in preparation tests")
+api.dispatch_whatsapp_report = deny_dispatch
+key = "report-v1-2026-12-12-run-123"
+group = "123456789@g.us"
+assert reserve_live_delivery(config, key, group)[0]
+conn = connect_log_db(config.db_path)
+try:
+    key = "report-v1-2026-12-11-run-123"
+    stamp = api.utc_now().isoformat()
+    conn.execute("""INSERT INTO whatsapp_dispatch_log
+        (idempotency_key, delivery_key, group_id, payload_sha256, dry_run,
+        actual_sent, message_id, status, created_at_utc, updated_at_utc)
+        VALUES (?, ?, ?, ?, 0, 1, ?, 'SENT', ?, ?)""",
+        (key + ":" + group, key, group, hashlib.sha256(png).hexdigest(), "fictional-message", stamp, stamp))
+    conn.commit()
+finally:
+    conn.close()
+uvicorn.run(app, host="127.0.0.1", port=8000, proxy_headers=False)
+`;
+  t.after(() => rmSync(scratch, {recursive: true, force: true}));
+  await start(t, python, ['-c', fixture, scratch], root, /Uvicorn running on http:\/\/127\.0\.0\.1:8000/);
   await start(t, process.execPath, [path.join(frontend, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '--hostname', '127.0.0.1', '--port', '3000'], frontend, /Ready in|Ready on|Ready\s*$/im);
   async function check(method, endpoint, body, status, forwarded, expected, overrides = {}) {
     const before = calls.length;
@@ -199,7 +248,45 @@ test('Next.js to FastAPI to simulated WhatsApp account service', { timeout: 1800
   await t.test('revoke group through protected chain', () => check('POST', `${base}/${id}/groups/revoke`, {groupId}, 200, 1, {id, groupId, approved: false}));
   await t.test('group membership rejection through chain', () => check('POST', `${base}/${id}/groups/approve`, {groupId: '999@g.us'}, 403, 1));
   await t.test('group mutation cross-site rejected', () => check('POST', `${base}/${id}/groups/revoke`, {groupId}, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
-  await t.test('sending unavailable' , () => check('POST', `${base}/${id}/send`, {}, 404, 0));
+  async function checkPrep(body, status, forwarded, preparationStatus, overrides = {}) {
+    const before = calls.length;
+    const response = await fetch(`${origin}${base}/${id}/report-prepare`, {
+      method: 'POST', headers: {'sec-fetch-site': 'same-origin', 'x-import-request': '1', origin, 'content-type': 'application/json', ...overrides},
+      body: JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(70000),
+    });
+    const text = await response.text();
+    assert.equal(response.status, status, text);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.ok(!text.includes(token) && !text.includes(internal));
+    assert.equal(calls.length - before, forwarded);
+    if (forwarded) {
+      const call = calls.at(-1);
+      assert.equal(call.url, `${base}/${id}/delivery/prepare`);
+      assert.equal(call.method, 'POST');
+      assert.equal(call.token, internal);
+      assert.equal(call.apiKey, undefined);
+      assert.deepEqual(JSON.parse(call.body), {groupId: body.group_id});
+    }
+    if (preparationStatus) assert.deepEqual(JSON.parse(text), {id, group_id: body.group_id, batch_id: body.batch_id, preparation_status: preparationStatus, delivery_enabled: false, actual_sent: false});
+  }
+  await t.test('preparation denies revoked destination', () => checkPrep(prep, 403, 1));
+  await t.test('restore fictional approval for preparation', () => check('POST', `${base}/${id}/groups/approve`, {groupId}, 200, 1, {id, groupId, approved: true}));
+  await t.test('preparation verifies archive through real backend', () => checkPrep(prep, 200, 1, 'READY_FOR_REVIEW'));
+  await t.test('preparation remains read-only on repeated request', () => checkPrep(prep, 200, 1, 'READY_FOR_REVIEW'));
+  await t.test('preparation detects existing reservation', () => checkPrep({...prep, report_date: pendingDate}, 200, 1, 'REVIEW_REQUIRED'));
+  await t.test('preparation detects verified historical delivery', () => checkPrep({...prep, report_date: sentDate}, 200, 1, 'ALREADY_SENT'));
+  await t.test('preparation rejects changed archive batch before preflight', () => checkPrep({...prep, batch_id: 'wrong'}, 409, 0));
+  await t.test('preparation rejects missing approval before preflight', () => checkPrep({...prep, approved: false}, 400, 0));
+  await t.test('preparation rejects cross-site before preflight', () => checkPrep(prep, 403, 0, undefined, {'sec-fetch-site': 'cross-site'}));
+  await t.test('preparation rejects malformed service eligibility', async () => {
+    reply = {status: 200, body: {id, groupId, eligible: true, deliveryEnabled: true}};
+    try { await checkPrep(prep, 503, 1); } finally { reply = null; }
+  });
+  await t.test('preparation rejects upstream failure without retry', async () => {
+    reply = {status: 503, body: {error: internal}};
+    try { await checkPrep(prep, 503, 1); } finally { reply = null; }
+  });
+  await t.test('sending unavailable'  , () => check('POST', `${base}/${id}/send`, {}, 404, 0));
   await t.test('duplicate registration conflict', () => check('POST', base, { label }, 409, 1));
   await t.test('wrong upstream account identity', async () => {
     reply = { status: 200, body: { account: { ...account(), id: '11234567-89ab-4cde-8123-456789abcdef' } } };
