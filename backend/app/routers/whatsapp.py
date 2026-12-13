@@ -609,8 +609,7 @@ from src.whatsapp_gateway import inspect_report_duplicate
 from backend.app.services.whatsapp_accounts import _configuration, _identity, _group_identity
 
 
-@router.post("/accounts/{id}/report-prepare")
-def prepare_account_report(id: str, payload: ReportDeliveryRequest):
+def _verified_account_report(id: str, payload: ReportDeliveryRequest):
     _configuration()
     if os.getenv("INFINITE_LOCAL_REPORTING_ENABLED") != "true":
         raise HTTPException(403, "Local reporting is disabled.")
@@ -641,6 +640,12 @@ def prepare_account_report(id: str, payload: ReportDeliveryRequest):
     except Exception:
         raise HTTPException(409, "Archived report is unavailable, stale, or invalid.") from None
     account_request("delivery/prepare", account_id=id, group_id=payload.group_id)
+    return config, key, content, image["sha256"]
+
+
+@router.post("/accounts/{id}/report-prepare")
+def prepare_account_report(id: str, payload: ReportDeliveryRequest):
+    config, key, _, _ = _verified_account_report(id, payload)
     try:
         duplicate = inspect_report_duplicate(config, key, payload.group_id)
     except Exception:
@@ -648,3 +653,46 @@ def prepare_account_report(id: str, payload: ReportDeliveryRequest):
     return {"id": id, "group_id": payload.group_id, "batch_id": payload.batch_id,
             "preparation_status": "READY_FOR_REVIEW" if duplicate == "CLEAR" else duplicate,
             "delivery_enabled": False, "actual_sent": False}
+
+
+from fastapi import Header
+from backend.app.services.account_delivery_bridge import (
+    _enabled as _delivery_enabled, claim_delivery_payload, send_delivery_ticket,
+)
+from src.account_report_dispatch import dispatch_verified_report
+
+
+class DeliveryClaimRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    groupId: str = Field(min_length=5, max_length=100, strict=True)
+    ticket: str = Field(min_length=64, max_length=64, strict=True)
+
+
+@router.post("/accounts/{id}/delivery-claim")
+def claim_account_delivery(id: str, payload: DeliveryClaimRequest,
+                           internal_token: str = Header(default="", alias="X-WhatsApp-Token")):
+    return claim_delivery_payload(WhatsAppGatewayConfig.from_env(), id=id,
+                                  groupId=payload.groupId, ticket=payload.ticket,
+                                  internal_token=internal_token)
+
+
+@router.post("/accounts/{id}/report-send")
+def send_account_report(id: str, payload: ReportDeliveryRequest):
+    _delivery_enabled()
+    config, key, content, digest = _verified_account_report(id, payload)
+    def authorize():
+        _delivery_enabled()
+        current_config, current_key, current_content, current_digest = _verified_account_report(id, payload)
+        return (current_config.db_path == config.db_path and current_key == key
+                and current_digest == digest and current_content == content)
+    try:
+        duplicate = inspect_report_duplicate(config, key, payload.group_id)
+        status = duplicate if duplicate != "CLEAR" else dispatch_verified_report(
+            config, account_id=id, group_id=payload.group_id, delivery_key=key,
+            batch_id=payload.batch_id, caption=payload.caption, png=content, png_sha256=digest,
+            approved=payload.approved, source_confirmed=payload.source_confirmed,
+            authorize=authorize, transport=send_delivery_ticket)
+    except Exception:
+        status = "REVIEW_REQUIRED"
+    return {"id": id, "group_id": payload.group_id, "batch_id": payload.batch_id,
+            "delivery_status": status, "actual_sent": status == "SENT"}

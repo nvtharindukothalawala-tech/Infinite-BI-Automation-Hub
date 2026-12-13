@@ -16,6 +16,7 @@ function createAccountApiRouter({
     clientManager,
     token,
     claimDelivery,
+    dispatchClaim,
     renderQR = value => QRCode.toDataURL(value, {
         errorCorrectionLevel: "M", margin: 4, scale: 4, type: "image/png"
     })
@@ -248,7 +249,7 @@ function createAccountApiRouter({
         }
     });
 
-    router.post("/:id/delivery/send", requireAccount, createDeliveryHandler({ clientManager, claimDelivery }));
+    router.post("/:id/delivery/send", requireAccount, createDeliveryHandler({ clientManager, claimDelivery, dispatchClaim }));
 
     router.post(
         "/:id/connect",

@@ -5,7 +5,7 @@ const { readV2ReportDeliveryMode } = require("./v2-report-delivery-mode");
 
 // Only a trusted, atomic claim provider may supply the archived image and approvals.
 // No provider is installed in production until the backend reservation bridge exists.
-function createDeliveryHandler({ clientManager, claimDelivery, readMode = readV2ReportDeliveryMode }) {
+function createDeliveryHandler({ clientManager, claimDelivery, dispatchClaim, readMode = readV2ReportDeliveryMode }) {
     return async (req, res) => {
         const fail = (status, error) => res.status(status).json({ error });
         try {
@@ -29,10 +29,12 @@ function createDeliveryHandler({ clientManager, claimDelivery, readMode = readV2
                 typeof claim.reservationKey !== "string" || !claim.reservationKey.endsWith(`:${groupId}`))
                 return uncertain();
             if (readMode() !== true) return uncertain();
-            const result = await clientManager.sendReportImage(id, {
+            const input = {
                 groupId, png: claim.png, caption: claim.caption, reservationKey: claim.reservationKey,
                 approved: claim.approved, sourceConfirmed: claim.sourceConfirmed
-            });
+            };
+            const result = typeof dispatchClaim === "function"
+                ? await dispatchClaim(id, input) : await clientManager.sendReportImage(id, input);
             if (result?.status === "SENT" && result.actualSent === true &&
                 typeof result.messageId === "string" && result.messageId.trim() && result.messageId.length <= 512)
                 return res.status(200).json({ id, groupId, status: "SENT", actualSent: true, messageId: result.messageId });

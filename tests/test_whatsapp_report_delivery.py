@@ -275,3 +275,35 @@ def test_v2_preparation_denied_destination_never_sends(preparation, monkeypatch)
         api.prepare_account_report(PREP_ID, request())
     assert error.value.status_code == 403
     assert not preparation[0][0] and not preparation[1].db_path.exists()
+
+
+def test_v2_send_disabled_by_default(preparation, monkeypatch):
+    monkeypatch.setenv('WHATSAPP_V2_REPORT_DELIVERY_ENABLED', 'false')
+    with pytest.raises(HTTPException) as error:
+        api.send_account_report(PREP_ID, request())
+    assert error.value.status_code == 403
+    assert not preparation[1].db_path.exists() and not preparation[2]
+
+
+def test_v2_send_claim_and_history(preparation, monkeypatch):
+    from src.account_delivery_tickets import claim_ticket
+    monkeypatch.setenv('WHATSAPP_V2_REPORT_DELIVERY_ENABLED', 'true')
+    _, config, _ = preparation
+    calls = []
+    def send(**kwargs):
+        calls.append(kwargs)
+        claim = claim_ticket(config, account_id=kwargs['id'], group_id=kwargs['groupId'], ticket=kwargs['ticket'])
+        assert claim and claim['png'] == PNG
+        return dict(id=kwargs['id'], groupId=kwargs['groupId'], status='SENT', actualSent=True, messageId='fictional')
+    monkeypatch.setattr(api, 'send_delivery_ticket', send)
+    assert api.send_account_report(PREP_ID, request())['delivery_status'] == 'SENT'
+    assert api.send_account_report(PREP_ID, request())['delivery_status'] == 'ALREADY_SENT'
+    assert len(calls) == 1
+
+
+def test_v2_claim_requires_internal_token(preparation, monkeypatch):
+    monkeypatch.setenv('WHATSAPP_V2_REPORT_DELIVERY_ENABLED', 'true')
+    with pytest.raises(HTTPException) as error:
+        api.claim_account_delivery(PREP_ID, api.DeliveryClaimRequest(groupId=REPORT_ID, ticket='a'*64), '')
+    assert error.value.status_code == 401
+    assert not preparation[1].db_path.exists()

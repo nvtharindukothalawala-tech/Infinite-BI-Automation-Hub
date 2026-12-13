@@ -160,7 +160,13 @@ if (v2AccountMode) {
         chromePath,
         headless: process.env.WHATSAPP_VISIBLE_BROWSER !== "true"
     });
-    v2ClientManager = new WhatsAppClientManager(accountManager, factory);
+    const { createClaimProvider } = require("./account-delivery-claim-provider");
+    const { createClaimScope } = require("./account-delivery-scope");
+    const scope = createClaimScope({ readMode: readV2ReportDeliveryMode });
+    v2ClientManager = new WhatsAppClientManager(accountManager, factory, {
+        reportAuthorization: scope.authorize,
+        reportMediaFactory: (...args) => new MessageMedia(...args)
+    });
     app.use("/api/whatsapp/accounts", authorize, (req, res, next) => {
         if (shuttingDown) {
             return res.status(503).json({ error: "Service is stopping" });
@@ -169,7 +175,9 @@ if (v2AccountMode) {
     }, createAccountApiRouter({
         accountManager,
         clientManager: v2ClientManager,
-        token: deliveryToken
+        token: deliveryToken,
+        claimDelivery: createClaimProvider(),
+        dispatchClaim: (id, input) => scope.dispatch(v2ClientManager, id, input)
     }));
 
     // These routes use the legacy client, never a V2 account. Block them
