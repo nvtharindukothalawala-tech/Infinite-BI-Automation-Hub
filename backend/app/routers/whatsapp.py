@@ -602,3 +602,49 @@ def approve_whatsapp_account_group(id: str, payload: GroupPermissionRequest):
 @router.post("/accounts/{id}/groups/revoke")
 def revoke_whatsapp_account_group(id: str, payload: GroupPermissionRequest):
     return account_request("groups/revoke", account_id=id, group_id=payload.groupId)
+
+
+# V2 report preparation only: never stage, reserve, dispatch or enable delivery.
+from src.whatsapp_gateway import inspect_report_duplicate
+from backend.app.services.whatsapp_accounts import _configuration, _identity, _group_identity
+
+
+@router.post("/accounts/{id}/report-prepare")
+def prepare_account_report(id: str, payload: ReportDeliveryRequest):
+    _configuration()
+    if os.getenv("INFINITE_LOCAL_REPORTING_ENABLED") != "true":
+        raise HTTPException(403, "Local reporting is disabled.")
+    if not _identity(id) or not _group_identity(payload.group_id) or not payload.caption.strip():
+        raise HTTPException(400, "Invalid report preparation request.")
+    if payload.approved is not True or payload.source_confirmed is not True:
+        raise HTTPException(403, "Source and recipient approval are required.")
+    config = WhatsAppGatewayConfig.from_env()
+    if payload.group_id in config.allowed_group_ids:
+        raise HTTPException(403, "Test destinations are not allowed.")
+    try:
+        _, manifest, report = get_report_context(payload.report_date)
+        if manifest.get("status") != "COMPLETED" or report["batch_id"] != payload.batch_id:
+            raise HTTPException(409, "Report batch changed.")
+        if (any(key in manifest for key in ("financial_review_only", "financial_basis", "financial_distribution_approved"))
+                or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true"):
+            if not financial_batch_distribution_allowed(manifest):
+                raise HTTPException(403, "Financial report is not approved for distribution.")
+        validate_report_freshness(manifest["completed_at_utc"], config.max_report_age_hours)
+        image = get_report_file(payload.report_date, "image", payload.batch_id)
+        content = image["content"]
+        if (image["batch_id"] != payload.batch_id or hashlib.sha256(content).hexdigest() != image["sha256"]
+                or not 8 < len(content) <= 10 * 1024 * 1024 or not content.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise HTTPException(409, "Report PNG integrity verification failed.")
+        key = f"report-v1-{payload.report_date.isoformat()}-run-{report['run_id']}"
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(409, "Archived report is unavailable, stale, or invalid.") from None
+    account_request("delivery/prepare", account_id=id, group_id=payload.group_id)
+    try:
+        duplicate = inspect_report_duplicate(config, key, payload.group_id)
+    except Exception:
+        raise HTTPException(503, "Delivery history unavailable.") from None
+    return {"id": id, "group_id": payload.group_id, "batch_id": payload.batch_id,
+            "preparation_status": "READY_FOR_REVIEW" if duplicate == "CLEAR" else duplicate,
+            "delivery_enabled": False, "actual_sent": False}

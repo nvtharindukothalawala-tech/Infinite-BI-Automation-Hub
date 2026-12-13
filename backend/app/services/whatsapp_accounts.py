@@ -26,6 +26,7 @@ OPERATIONS = {
     "qr": ("GET", "/qr", 5),
     "qr-image": ("GET", "/qr-image", 5),
     "select": ("POST", "/select", 10),
+    "delivery/prepare": ("POST", "/delivery/prepare", 25),
     "groups": ("GET", "/groups", 20),
     "groups/approve": ("POST", "/groups/approve", 25),
     "groups/revoke": ("POST", "/groups/revoke", 10),
@@ -101,6 +102,12 @@ def _response(data, operation, account_id, group_id=None):
         if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
             raise ValueError("Invalid account selection")
         return {"accounts": accounts, "activeAccountId": active}
+    if operation == "delivery/prepare":
+        if (set(data) != {"id", "groupId", "eligible", "deliveryEnabled"}
+                or data["id"] != account_id or data["groupId"] != group_id
+                or data["eligible"] is not True or data["deliveryEnabled"] is not False):
+            raise ValueError("Invalid delivery preparation response")
+        return data
     if operation == "groups":
         if set(data) != {"id", "groups", "approvedGroupIds"} or data["id"] != account_id:
             raise ValueError("Invalid group response")
@@ -187,7 +194,7 @@ def account_request(operation: str, *, account_id: str | None = None, label: str
         if not _identity(account_id):
             raise HTTPException(400, "Invalid account ID.")
         path = f"{ACCOUNT_PATH}/{account_id}{suffix}"
-    group_mutation = operation in ("groups/approve", "groups/revoke")
+    group_mutation = operation in ("groups/approve", "groups/revoke", "delivery/prepare")
     if group_mutation:
         if not _group_identity(group_id) or label is not None:
             raise HTTPException(400, "Invalid group request.")
@@ -226,7 +233,7 @@ def account_request(operation: str, *, account_id: str | None = None, label: str
     except HTTPError as error:
         code = error.code
         error.close()
-        if code in (400, 404, 409) or (code == 403 and operation == "groups/approve"):
+        if code in (400, 404, 409) or (code == 403 and operation in ("groups/approve", "delivery/prepare")):
             raise HTTPException(code, "Account request rejected.") from None
         raise HTTPException(503, failure) from None
     except (URLError, OSError, ValueError, TypeError, RecursionError):

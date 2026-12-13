@@ -916,6 +916,31 @@ def get_delivery_history(
         conn.close()
 
 
+def inspect_report_duplicate(config, delivery_key, group_id):
+    """Read existing report/group records; no reservation or database creation."""
+    key = f"{delivery_key.strip()}:{group_id.strip()}"
+    path = Path(config.db_path).resolve()
+    if not path.exists():
+        return "CLEAR"
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=5)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if "whatsapp_dispatch_log" in tables:
+            row = conn.execute("SELECT actual_sent, status, message_id, dry_run FROM whatsapp_dispatch_log WHERE idempotency_key = ?", (key,)).fetchone()
+            if row and row[0] == 1:
+                return "ALREADY_SENT" if row[1] == "SENT" and row[2] and row[3] == 0 else "REVIEW_REQUIRED"
+            if row and row[3] == 0:
+                return "REVIEW_REQUIRED"
+        if "whatsapp_live_reservations" in tables:
+            row = conn.execute("SELECT status FROM whatsapp_live_reservations WHERE idempotency_key = ?", (key,)).fetchone()
+            if row:
+                return "REVIEW_REQUIRED"
+        return "CLEAR"
+    finally:
+        conn.close()
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Controlled WhatsApp gateway CLI (dev/test).")
     parser.add_argument("--health", action="store_true", help="Check local WhatsApp service health.")

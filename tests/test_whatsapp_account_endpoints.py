@@ -171,3 +171,11 @@ def test_invalid_group_permission(setup, operation, body, code):
     client, build = setup
     assert call(client, "POST", f"{BASE}/{ID}/{operation}", body).status_code == code
     build.assert_not_called()
+
+
+@pytest.mark.parametrize("token", [None, "wrong-token"])
+def test_report_prepare_requires_api_key(setup, token):
+    client, build = setup
+    body = {"report_date": "2026-12-13", "batch_id": "fictional", "group_id": "123@g.us", "caption": "Fictional", "approved": True, "source_confirmed": True}
+    assert call(client, "POST", f"{BASE}/{ID}/report-prepare", body, token).status_code == 401
+    build.assert_not_called()

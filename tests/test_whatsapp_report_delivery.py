@@ -198,3 +198,80 @@ def test_financial_report_without_confirmation_blocked(
 
     assert error.value.status_code == 403
     assert not setup[0]
+
+
+@pytest.fixture
+def preparation(setup, monkeypatch):
+    from backend.app.services import whatsapp_accounts as transport
+    from dataclasses import replace
+    for flag in transport.DELIVERY_FLAGS:
+        monkeypatch.setenv(flag, "false")
+    monkeypatch.setenv("WHATSAPP_V2_ACCOUNT_MODE", "true")
+    monkeypatch.setenv("INFINITE_RUNTIME_PROFILE", "local")
+    monkeypatch.setenv("WHATSAPP_INTERNAL_API_TOKEN", "fictional-" + "a" * 32)
+    monkeypatch.setenv("WHATSAPP_SERVICE_URL", transport.SERVICE_URL)
+    monkeypatch.setenv("INFINITE_FINANCIAL_REVIEW_ENABLED", "false")
+    config = replace(api.WhatsAppGatewayConfig.from_env(), db_path=setup[3] / "test.db")
+    monkeypatch.setattr(api, "WhatsAppGatewayConfig", type("Config", (), {"from_env": staticmethod(lambda: config)}))
+    calls = []
+    def preflight(operation, **kwargs):
+        calls.append((operation, kwargs))
+        return {"eligible": True, "deliveryEnabled": False}
+    monkeypatch.setattr(api, "account_request", preflight)
+    return setup, config, calls
+
+
+PREP_ID = "01234567-89ab-4cde-8123-456789abcdef"
+
+
+def test_v2_report_preparation_never_sends_or_reserves(preparation):
+    setup, config, calls = preparation
+    result = api.prepare_account_report(PREP_ID, request())
+    assert result == {"id": PREP_ID, "group_id": REPORT_ID, "batch_id": "fictional-batch", "preparation_status": "READY_FOR_REVIEW", "delivery_enabled": False, "actual_sent": False}
+    assert calls == [("delivery/prepare", {"account_id": PREP_ID, "group_id": REPORT_ID})]
+    assert not setup[0] and not config.db_path.exists()
+
+
+@pytest.mark.parametrize("changes,code", [({"approved": False}, 403), ({"source_confirmed": False}, 403), ({"batch_id": "wrong"}, 409), ({"group_id": TEST_ID}, 403)])
+def test_v2_report_preparation_rejects_before_preflight(preparation, changes, code):
+    with pytest.raises(HTTPException) as error:
+        api.prepare_account_report(PREP_ID, request(**changes))
+    assert error.value.status_code == code
+    assert not preparation[2] and not preparation[0][0]
+
+
+def test_v2_report_preparation_duplicate_is_account_independent(preparation):
+    from src.whatsapp_gateway import reserve_live_delivery
+    setup, config, calls = preparation
+    key = f"report-v1-{date.today().isoformat()}-run-123"
+    assert reserve_live_delivery(config, key, REPORT_ID)[0] is True
+    for account in (PREP_ID, "11234567-89ab-4cde-8123-456789abcdef"):
+        assert api.prepare_account_report(account, request())["preparation_status"] == "REVIEW_REQUIRED"
+    assert len(calls) == 2 and not setup[0]
+
+
+@pytest.mark.parametrize("case", ["stale", "hash", "financial", "delivery_flag"])
+def test_v2_preparation_rejects_unsafe_configuration_or_archive(preparation, monkeypatch, case):
+    setup, config, calls = preparation
+    if case == "stale":
+        setup[1]["completed_at_utc"] = (api.utc_now() - timedelta(hours=48)).isoformat()
+    elif case == "hash":
+        monkeypatch.setattr(api, "get_report_file", lambda *args: {"batch_id": "fictional-batch", "content": PNG, "sha256": "0" * 64})
+    elif case == "financial":
+        setup[1]["financial_review_only"] = True
+    else:
+        monkeypatch.setenv("WHATSAPP_REPORT_SEND_ENABLED", "true")
+    with pytest.raises(HTTPException) as error:
+        api.prepare_account_report(PREP_ID, request())
+    assert error.value.status_code == (409 if case in ("stale", "hash") else 403)
+    assert not calls and not setup[0] and not config.db_path.exists()
+
+
+def test_v2_preparation_denied_destination_never_sends(preparation, monkeypatch):
+    def reject(*args, **kwargs):
+        raise HTTPException(403, "Denied")
+    monkeypatch.setattr(api, "account_request", reject)
+    with pytest.raises(HTTPException) as error:
+        api.prepare_account_report(PREP_ID, request())
+    assert error.value.status_code == 403
+    assert not preparation[0][0] and not preparation[1].db_path.exists()

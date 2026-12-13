@@ -271,3 +271,20 @@ def test_invalid_group_response(monkeypatch, operation, payload):
         transport.account_request(operation, account_id=ID, **kwargs)
     assert exc.value.status_code == 503
     assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("changes", [None, {"id": "wrong"}, {"groupId": "456@g.us"}, {"eligible": 1}, {"deliveryEnabled": True}, {"secret": "hidden"}])
+def test_report_preflight_contract(monkeypatch, changes):
+    payload = dict(id=ID, groupId="123@g.us", eligible=True, deliveryEnabled=False)
+    payload.update(changes or {})
+    opener, _ = mocked(monkeypatch, payload)
+    if changes is None:
+        assert transport.account_request("delivery/prepare", account_id=ID, group_id="123@g.us") == payload
+        req = opener.open.call_args.args[0]
+        assert req.full_url.endswith(f"/{ID}/delivery/prepare")
+        assert req.get_method() == "POST" and json.loads(req.data) == {"groupId": "123@g.us"}
+    else:
+        with pytest.raises(HTTPException) as error:
+            transport.account_request("delivery/prepare", account_id=ID, group_id="123@g.us")
+        assert error.value.status_code == 503
+    assert opener.open.call_count == 1
