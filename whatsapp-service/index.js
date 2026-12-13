@@ -29,6 +29,9 @@ if (!["true", "false"].includes(v2ModeValue)) {
     throw new Error("Invalid WHATSAPP_V2_ACCOUNT_MODE configuration.");
 }
 const v2AccountMode = v2ModeValue === "true";
+const { readV2ReportDeliveryMode } = require("./v2-report-delivery-mode");
+// Configuration only: no delivery route or client authorization is enabled here.
+readV2ReportDeliveryMode(process.env);
 if (v2AccountMode && [
     "WHATSAPP_GATEWAY_ENABLED",
     "WHATSAPP_DEV_SEND_ENABLED",

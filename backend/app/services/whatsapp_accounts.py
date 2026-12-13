@@ -42,7 +42,24 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def v2_report_delivery_requested():
+    """Configuration opt-in only; not a delivery authorization."""
+    value = os.getenv("WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "false")
+    if value not in ("true", "false"):
+        raise HTTPException(403, "Invalid V2 report delivery configuration.")
+    if value == "false":
+        return False
+    if (os.getenv("WHATSAPP_V2_ACCOUNT_MODE") != "true"
+            or os.getenv("INFINITE_TRUSTED_WORKSTATION_MODE") != "true"
+            or os.getenv("INFINITE_RUNTIME_PROFILE", "local") != "local"
+            or os.getenv("INFINITE_LOCAL_REPORTING_ENABLED") != "true"
+            or any(os.getenv(key, "false") != "false" for key in DELIVERY_FLAGS)):
+        raise HTTPException(403, "Unsafe V2 report delivery configuration.")
+    return True
+
+
 def _configuration():
+    v2_report_delivery_requested()
     if (
         os.getenv("WHATSAPP_V2_ACCOUNT_MODE") != "true"
         or os.getenv("INFINITE_TRUSTED_WORKSTATION_MODE") != "true"

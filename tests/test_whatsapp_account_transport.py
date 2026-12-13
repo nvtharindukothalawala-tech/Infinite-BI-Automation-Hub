@@ -18,6 +18,7 @@ ACCOUNT = dict(id=ID, label="Demo", status="disconnected", connected=False,
 
 @pytest.fixture(autouse=True)
 def environment(monkeypatch):
+    monkeypatch.delenv("WHATSAPP_V2_REPORT_DELIVERY_ENABLED", raising=False)
     for key in transport.DELIVERY_FLAGS:
         monkeypatch.setenv(key, "false")
     for key, value in {
@@ -288,3 +289,36 @@ def test_report_preflight_contract(monkeypatch, changes):
             transport.account_request("delivery/prepare", account_id=ID, group_id="123@g.us")
         assert error.value.status_code == 503
     assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("value", [None, "false", "true", "TRUE", "", "1", " true "])
+def test_v2_report_delivery_mode(monkeypatch, value):
+    monkeypatch.setenv("INFINITE_LOCAL_REPORTING_ENABLED", "true")
+    if value is not None:
+        monkeypatch.setenv("WHATSAPP_V2_REPORT_DELIVERY_ENABLED", value)
+    if value in (None, "false", "true"):
+        assert transport.v2_report_delivery_requested() is (value == "true")
+        assert transport._configuration() == TOKEN
+    else:
+        with pytest.raises(HTTPException) as exc:
+            transport._configuration()
+        assert exc.value.status_code == 403
+    urllib.request.build_opener.assert_not_called()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("WHATSAPP_V2_ACCOUNT_MODE", "false"),
+    ("INFINITE_TRUSTED_WORKSTATION_MODE", "false"),
+    ("INFINITE_RUNTIME_PROFILE", "isolated"),
+    ("INFINITE_LOCAL_REPORTING_ENABLED", "false"),
+    *[(key, "true") for key in transport.DELIVERY_FLAGS],
+    *[(key, "FALSE") for key in transport.DELIVERY_FLAGS],
+])
+def test_v2_report_delivery_unsafe_opt_in(monkeypatch, key, value):
+    monkeypatch.setenv("WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true")
+    monkeypatch.setenv("INFINITE_LOCAL_REPORTING_ENABLED", "true")
+    monkeypatch.setenv(key, value)
+    with pytest.raises(HTTPException) as exc:
+        transport._configuration()
+    assert exc.value.status_code == 403
+    urllib.request.build_opener.assert_not_called()

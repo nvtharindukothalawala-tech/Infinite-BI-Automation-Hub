@@ -85,6 +85,11 @@ export async function handleAccountRequest(request: NextRequest, operation: Acco
   const uncertain = "Account operation outcome unverified. Refresh account status before retrying.";
   try {
     const local = getLocalRuntime();
+    const deliveryMode = process.env.WHATSAPP_V2_REPORT_DELIVERY_ENABLED ?? "false";
+    if ((deliveryMode !== "true" && deliveryMode !== "false") ||
+        (deliveryMode === "true" && process.env.INFINITE_LOCAL_REPORTING_ENABLED !== "true")) {
+      return fail("Invalid V2 report delivery configuration.", 403);
+    }
     if (process.env.WHATSAPP_V2_ACCOUNT_MODE !== "true" ||
         process.env.INFINITE_TRUSTED_WORKSTATION_MODE !== "true" ||
         (process.env.INFINITE_RUNTIME_PROFILE ?? "local") !== "local" ||
