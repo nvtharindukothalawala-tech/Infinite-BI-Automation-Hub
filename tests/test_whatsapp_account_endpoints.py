@@ -23,6 +23,8 @@ CASES = [
     ("GET", f"{BASE}/{ID}/status", "status", None),
     ("GET", f"{BASE}/{ID}/qr", "qr", None),
     ("GET", f"{BASE}/{ID}/qr-image", "qr-image", None),
+    ("GET", f"{BASE}/{ID}/groups", "groups", None),
+    *[("POST", f"{BASE}/{ID}/{op}", op, {"groupId": "123@g.us"}) for op in ("groups/approve", "groups/revoke")],
     *[("POST", f"{BASE}/{ID}/{op}", op, {}) for op in
       ("connect", "disconnect", "reconnect", "select")],
 ]
@@ -86,6 +88,10 @@ def test_success(setup, method, path, operation, body):
         raw = {"activeAccount": dict(ACCOUNT, private="hidden")}
     if operation == "qr-image":
         expected = raw = {"id": ID, "qrAvailable": True, "image": PNG_FIXTURE}
+    if operation == "groups":
+        expected = raw = {"id": ID, "groups": [{"id": "123@g.us", "name": "Demo", "approved": True}], "approvedGroupIds": ["123@g.us", "456@g.us"]}
+    if operation in ("groups/approve", "groups/revoke"):
+        expected = raw = {"id": ID, "groupId": "123@g.us", "approved": operation == "groups/approve"}
     response = io.BytesIO(json.dumps(raw).encode())
     response.status = 201 if operation == "create" else 200
     opener = Mock()
@@ -156,4 +162,12 @@ def test_qr_blocked_when_delivery_enabled(setup, monkeypatch):
 def test_qr_image_wrong_method(setup):
     client, build = setup
     assert call(client, "POST", f"{BASE}/{ID}/qr-image", {}).status_code == 405
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["groups/approve", "groups/revoke"])
+@pytest.mark.parametrize("body,code", [({}, 422), ({"groupId": 123}, 422), ({"groupId": "123@g.us", "send": True}, 422), ({"groupId": "123@c.us"}, 400), ({"groupId": "123@g.us\n"}, 400)])
+def test_invalid_group_permission(setup, operation, body, code):
+    client, build = setup
+    assert call(client, "POST", f"{BASE}/{ID}/{operation}", body).status_code == code
     build.assert_not_called()

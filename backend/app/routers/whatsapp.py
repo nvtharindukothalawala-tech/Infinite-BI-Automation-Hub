@@ -582,3 +582,23 @@ def disconnect_whatsapp_account(id: str, payload: AccountOperationRequest | None
 @router.post("/accounts/{id}/reconnect")
 def reconnect_whatsapp_account(id: str, payload: AccountOperationRequest | None = None):
     return account_request("reconnect", account_id=id)
+
+
+class GroupPermissionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    groupId: str = Field(min_length=1, max_length=100, strict=True)
+
+
+@router.get("/accounts/{id}/groups")
+def whatsapp_account_groups(id: str):
+    return account_request("groups", account_id=id)
+
+
+@router.post("/accounts/{id}/groups/approve")
+def approve_whatsapp_account_group(id: str, payload: GroupPermissionRequest):
+    return account_request("groups/approve", account_id=id, group_id=payload.groupId)
+
+
+@router.post("/accounts/{id}/groups/revoke")
+def revoke_whatsapp_account_group(id: str, payload: GroupPermissionRequest):
+    return account_request("groups/revoke", account_id=id, group_id=payload.groupId)

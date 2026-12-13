@@ -26,6 +26,9 @@ OPERATIONS = {
     "qr": ("GET", "/qr", 5),
     "qr-image": ("GET", "/qr-image", 5),
     "select": ("POST", "/select", 10),
+    "groups": ("GET", "/groups", 20),
+    "groups/approve": ("POST", "/groups/approve", 25),
+    "groups/revoke": ("POST", "/groups/revoke", 10),
     "connect": ("POST", "/connect", 195),
     "disconnect": ("POST", "/disconnect", 60),
     "reconnect": ("POST", "/reconnect", 255),
@@ -57,6 +60,10 @@ def _identity(value):
     return isinstance(value, str) and UUID_PATTERN.fullmatch(value) is not None
 
 
+def _group_identity(value):
+    return isinstance(value, str) and len(value) <= 100 and re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", value) is not None
+
+
 def _account(value, status=True):
     if not isinstance(value, dict) or not _identity(value.get("id")):
         raise ValueError("Invalid account identity")
@@ -82,7 +89,7 @@ def _account(value, status=True):
     return result
 
 
-def _response(data, operation, account_id):
+def _response(data, operation, account_id, group_id=None):
     if not isinstance(data, dict):
         raise ValueError("Invalid response")
     if operation == "list":
@@ -94,6 +101,32 @@ def _response(data, operation, account_id):
         if len(ids) != len(accounts) or (active is not None and (not _identity(active) or active not in ids)):
             raise ValueError("Invalid account selection")
         return {"accounts": accounts, "activeAccountId": active}
+    if operation == "groups":
+        if set(data) != {"id", "groups", "approvedGroupIds"} or data["id"] != account_id:
+            raise ValueError("Invalid group response")
+        groups, approved = data["groups"], data["approvedGroupIds"]
+        if (not isinstance(groups, list) or len(groups) > 1000
+                or not isinstance(approved, list) or len(approved) > 1000
+                or not all(_group_identity(item) for item in approved)
+                or len(set(approved)) != len(approved)):
+            raise ValueError("Invalid group list")
+        approved_set, seen = set(approved), set()
+        for group in groups:
+            if (not isinstance(group, dict) or set(group) != {"id", "name", "approved"}
+                    or not _group_identity(group["id"]) or group["id"] in seen
+                    or not isinstance(group["name"], str) or not group["name"].strip()
+                    or len(group["name"].encode("utf-16-le")) // 2 > 256
+                    or type(group["approved"]) is not bool
+                    or group["approved"] != (group["id"] in approved_set)):
+                raise ValueError("Invalid group record")
+            seen.add(group["id"])
+        return {"id": account_id, "groups": groups, "approvedGroupIds": approved}
+    if operation in ("groups/approve", "groups/revoke"):
+        if (set(data) != {"id", "groupId", "approved"} or data["id"] != account_id
+                or data["groupId"] != group_id or type(data["approved"]) is not bool
+                or data["approved"] != (operation == "groups/approve")):
+            raise ValueError("Invalid group permission response")
+        return {"id": account_id, "groupId": group_id, "approved": data["approved"]}
     if operation == "select":
         if set(data) != {"activeAccount"}:
             raise ValueError("Invalid selection response")
@@ -140,7 +173,7 @@ def _response(data, operation, account_id):
     return {"account": account}
 
 
-def account_request(operation: str, *, account_id: str | None = None, label: str | None = None):
+def account_request(operation: str, *, account_id: str | None = None, label: str | None = None, group_id: str | None = None):
     """Issue one allowlisted request; never retry an uncertain mutation."""
     token = _configuration()
     if operation not in OPERATIONS:
@@ -154,6 +187,12 @@ def account_request(operation: str, *, account_id: str | None = None, label: str
         if not _identity(account_id):
             raise HTTPException(400, "Invalid account ID.")
         path = f"{ACCOUNT_PATH}/{account_id}{suffix}"
+    group_mutation = operation in ("groups/approve", "groups/revoke")
+    if group_mutation:
+        if not _group_identity(group_id) or label is not None:
+            raise HTTPException(400, "Invalid group request.")
+    elif group_id is not None:
+        raise HTTPException(400, "Unexpected group ID.")
     body = None
     if operation == "create":
         try:
@@ -165,6 +204,8 @@ def account_request(operation: str, *, account_id: str | None = None, label: str
         body = json.dumps({"label": label.strip()}).encode("utf-8")
     elif label is not None:
         raise HTTPException(400, "Unexpected account label.")
+    elif group_mutation:
+        body = json.dumps({"groupId": group_id}).encode("utf-8")
     elif method == "POST":
         body = b"{}"
     headers = {"Accept": "application/json", "X-WhatsApp-Token": token}
@@ -181,11 +222,11 @@ def account_request(operation: str, *, account_id: str | None = None, label: str
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             if len(raw) > MAX_RESPONSE_BYTES:
                 raise ValueError("Response too large")
-            return _response(json.loads(raw.decode("utf-8")), operation, account_id)
+            return _response(json.loads(raw.decode("utf-8")), operation, account_id, group_id)
     except HTTPError as error:
         code = error.code
         error.close()
-        if code in (400, 404, 409):
+        if code in (400, 404, 409) or (code == 403 and operation == "groups/approve"):
             raise HTTPException(code, "Account request rejected.") from None
         raise HTTPException(503, failure) from None
     except (URLError, OSError, ValueError, TypeError, RecursionError):

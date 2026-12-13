@@ -236,3 +236,38 @@ def test_invalid_selection_response(monkeypatch, payload):
     assert result.value.status_code == 503
     assert "unverified" in result.value.detail
     assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("operation,timeout", [("groups", 20), ("groups/approve", 25), ("groups/revoke", 10)])
+def test_group_transport(monkeypatch, operation, timeout):
+    mutation = operation != "groups"
+    payload = ({"id": ID, "groupId": "123@g.us", "approved": operation == "groups/approve"} if mutation else
+               {"id": ID, "groups": [{"id": "123@g.us", "name": "Demo", "approved": True}], "approvedGroupIds": ["123@g.us", "456@g.us"]})
+    opener, _ = mocked(monkeypatch, payload)
+    kwargs = {"group_id": "123@g.us"} if mutation else {}
+    assert transport.account_request(operation, account_id=ID, **kwargs) == payload
+    request = opener.open.call_args.args[0]
+    assert request.full_url == transport.SERVICE_URL + transport.ACCOUNT_PATH + f"/{ID}/{operation}"
+    assert request.get_method() == ("POST" if mutation else "GET")
+    assert request.get_header("X-whatsapp-token") == TOKEN
+    assert (json.loads(request.data) if mutation else request.data) == ({"groupId": "123@g.us"} if mutation else None)
+    assert opener.open.call_args.kwargs == {"timeout": timeout}
+    assert opener.open.call_count == 1
+
+
+@pytest.mark.parametrize("operation,payload", [
+    ("groups", {"id": ID, "groups": [], "approvedGroupIds": ["123@g.us", "123@g.us"]}),
+    ("groups", {"id": ID, "groups": [{"id": "123@g.us", "name": "Demo", "approved": True}], "approvedGroupIds": []}),
+    ("groups", {"id": ID, "groups": [{"id": "123@g.us", "name": "Demo", "approved": False, "participants": []}], "approvedGroupIds": []}),
+    ("groups", {"id": "other", "groups": [], "approvedGroupIds": []}),
+    ("groups/approve", {"id": ID, "groupId": "456@g.us", "approved": True}),
+    ("groups/approve", {"id": ID, "groupId": "123@g.us", "approved": False}),
+    ("groups/revoke", {"id": ID, "groupId": "123@g.us", "approved": 0}),
+])
+def test_invalid_group_response(monkeypatch, operation, payload):
+    opener, _ = mocked(monkeypatch, payload)
+    kwargs = {} if operation == "groups" else {"group_id": "123@g.us"}
+    with pytest.raises(HTTPException) as exc:
+        transport.account_request(operation, account_id=ID, **kwargs)
+    assert exc.value.status_code == 503
+    assert opener.open.call_count == 1
