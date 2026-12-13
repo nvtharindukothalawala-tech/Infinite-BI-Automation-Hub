@@ -6,6 +6,7 @@ const { createAccountApiAuth } = require("./account-api-auth");
 
 const { validGroupId } = require("./account-registry");
 const { checkReportDestination } = require("./delivery-preflight");
+const { createDeliveryHandler } = require("./account-delivery-endpoint");
 
 const UUID_PATTERN =
     /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -14,6 +15,7 @@ function createAccountApiRouter({
     accountManager,
     clientManager,
     token,
+    claimDelivery,
     renderQR = value => QRCode.toDataURL(value, {
         errorCorrectionLevel: "M", margin: 4, scale: 4, type: "image/png"
     })
@@ -245,6 +247,8 @@ function createAccountApiRouter({
             permissionOperations.delete(id);
         }
     });
+
+    router.post("/:id/delivery/send", requireAccount, createDeliveryHandler({ clientManager, claimDelivery }));
 
     router.post(
         "/:id/connect",
