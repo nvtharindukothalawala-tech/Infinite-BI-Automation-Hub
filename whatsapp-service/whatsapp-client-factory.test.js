@@ -207,3 +207,83 @@ test("rejects invalid browser mode", t => {
         /Invalid headless configuration/
     );
 });
+
+
+test("explicitly uses CDP for V2 accounts", t => {
+    const { factory, first } = setup(t);
+
+    assert.equal(
+        factory(first).options.puppeteer.protocol,
+        "cdp"
+    );
+});
+
+test("rejects empty Chrome configuration", t => {
+    const { options, dependencies } = setup(t);
+
+    assert.throws(
+        () => createWhatsAppClientFactory(
+            { ...options, chromePath: "" },
+            dependencies
+        ),
+        /Chrome executable path is required/
+    );
+});
+
+test("rejects relative Chrome executable paths", t => {
+    const { options, dependencies } = setup(t);
+
+    assert.throws(
+        () => createWhatsAppClientFactory(
+            { ...options, chromePath: "chrome.exe" },
+            dependencies
+        ),
+        /Chrome executable must use an absolute local path/
+    );
+});
+
+test("rejects Chrome directory instead of executable", t => {
+    const { options, dependencies } = setup(t);
+
+    assert.throws(
+        () => createWhatsAppClientFactory(
+            {
+                ...options,
+                chromePath: path.dirname(options.chromePath)
+            },
+            dependencies
+        ),
+        /Chrome executable not found/
+    );
+});
+
+test("rejects executable removed after factory creation", t => {
+    const { factory, first, options } = setup(t);
+
+    fs.unlinkSync(options.chromePath);
+
+    assert.throws(
+        () => factory(first),
+        /Chrome executable not found/
+    );
+});
+
+test("preserves V2 browser sandbox arguments", t => {
+    const { factory, first } = setup(t);
+
+    const args = factory(first).options.puppeteer.args;
+
+    assert.deepEqual(args, [
+        "--disable-dev-shm-usage",
+        "--disable-crash-reporter"
+    ]);
+
+    assert.ok(!args.includes("--no-sandbox"));
+    assert.ok(!args.includes("--disable-setuid-sandbox"));
+});
+
+test("project Puppeteer configuration skips downloads", () => {
+    const configuration = require("./.puppeteerrc.cjs");
+
+    assert.equal(configuration.skipDownload, true);
+});

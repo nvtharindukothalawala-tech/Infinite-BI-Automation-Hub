@@ -648,3 +648,61 @@ subject to verification.
 
 The current release is intended for restricted local
 evaluation and internal technical review.
+
+
+## V2 WhatsApp browser security requirements
+
+This section applies to the V2 WhatsApp account management mode.
+It does not authorize production deployment or live message delivery.
+
+V2 uses an explicitly configured local Google Chrome executable
+and the Chrome DevTools Protocol (CDP).
+
+Before installing WhatsApp service dependencies on an approved
+V2 workstation, verify that Google Chrome is installed and maintained
+through the organization's trusted software update process.
+
+From the V2 project root:
+
+```powershell
+$chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"
+
+if (-not (Test-Path -LiteralPath $chrome -PathType Leaf)) {
+    throw "An approved local Google Chrome installation is required."
+}
+
+$env:PUPPETEER_SKIP_DOWNLOAD = "true"
+
+Push-Location whatsapp-service
+
+try {
+    npm.cmd ci
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "WhatsApp dependency installation failed."
+    }
+}
+finally {
+    Pop-Location
+}
+```
+
+Use the correct approved absolute Chrome path for the workstation.
+Set CHROME_EXECUTABLE_PATH in the private V2 configuration.
+
+The tracked Puppeteer configuration disables automatic browser
+downloads by default. The desktop launcher additionally sets
+PUPPETEER_SKIP_DOWNLOAD=true for V2 runtime processes.
+
+Do not override this setting, manually download browser binaries
+through Puppeteer, enable alternative browser protocols, or disable
+the browser sandbox in V2.
+
+Keep report and financial delivery permissions disabled unless
+separately authorized for a controlled test.
+
+These controls reduce exposure to browser installation and
+alternative protocol execution paths. They do not remove the
+underlying dependency vulnerabilities. Outstanding high-severity
+audit findings require remediation or formal security acceptance
+before production deployment.

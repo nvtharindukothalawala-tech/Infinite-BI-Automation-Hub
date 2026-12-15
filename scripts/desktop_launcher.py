@@ -71,6 +71,9 @@ def configure_whatsapp_environment(environment):
     environment["INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED"] = "false"
 
     if mode == "true":
+        # V2 uses an explicitly provisioned local Chrome executable.
+        environment["PUPPETEER_SKIP_DOWNLOAD"] = "true"
+
         environment.update({
             "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED": "false",
             "WHATSAPP_GATEWAY_ENABLED": "false",

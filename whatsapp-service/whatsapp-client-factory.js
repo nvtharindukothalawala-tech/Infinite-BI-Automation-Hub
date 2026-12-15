@@ -30,6 +30,16 @@ function createWhatsAppClientFactory(options, dependencies) {
     }
 
     const resolvedAuthPath = path.resolve(authDataPath);
+    if (
+        !path.isAbsolute(chromePath) ||
+        (
+            process.platform === "win32" &&
+            !/^[A-Za-z]:[\\/]/.test(chromePath)
+        )
+    ) {
+        throw new Error("Chrome executable must use an absolute local path.");
+    }
+
     const resolvedChromePath = path.resolve(chromePath);
 
     if (
@@ -55,6 +65,13 @@ function createWhatsAppClientFactory(options, dependencies) {
             throw new Error("Invalid account session identity.");
         }
 
+        if (
+            !fs.existsSync(resolvedChromePath) ||
+            !fs.statSync(resolvedChromePath).isFile()
+        ) {
+            throw new Error("Chrome executable not found.");
+        }
+
         return new Client({
             authStrategy: new LocalAuth({
                 clientId: account.clientId,
@@ -63,6 +80,7 @@ function createWhatsAppClientFactory(options, dependencies) {
 
             puppeteer: {
                 executablePath: resolvedChromePath,
+                protocol: "cdp",
                 headless,
                 timeout: 60000,
                 args: [
