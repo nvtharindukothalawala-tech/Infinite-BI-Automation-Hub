@@ -399,6 +399,7 @@ from src.whatsapp_gateway import validate_report_freshness, get_dispatch_record
 from src.financial_distribution import (
     financial_distribution_enabled,
     financial_batch_distribution_allowed,
+    v2_financial_batch_distribution_allowed,
 )
 
 
@@ -626,7 +627,7 @@ def _verified_account_report(id: str, payload: ReportDeliveryRequest):
             raise HTTPException(409, "Report batch changed.")
         if (any(key in manifest for key in ("financial_review_only", "financial_basis", "financial_distribution_approved"))
                 or os.getenv("INFINITE_FINANCIAL_REVIEW_ENABLED") == "true"):
-            if not financial_batch_distribution_allowed(manifest):
+            if not v2_financial_batch_distribution_allowed(manifest):
                 raise HTTPException(403, "Financial report is not approved for distribution.")
         validate_report_freshness(manifest["completed_at_utc"], config.max_report_age_hours)
         image = get_report_file(payload.report_date, "image", payload.batch_id)

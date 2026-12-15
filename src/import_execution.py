@@ -221,10 +221,10 @@ def execute_import(
                 if "financial_review_only" in manifest:
 
                     from src.financial_distribution import (
-                        financial_batch_distribution_allowed,
+                        financial_generation_batch_distribution_allowed,
                     )
 
-                    allowed = financial_batch_distribution_allowed(
+                    allowed = financial_generation_batch_distribution_allowed(
                         manifest
                     )
 

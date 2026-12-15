@@ -129,10 +129,10 @@ def generate_batch_review(
         archive_dir=archive_dir,
     )
     if approved:
-        from src.financial_distribution import financial_distribution_enabled
+        from src.financial_distribution import financial_generation_distribution_enabled
         from src.financial_report_review import warnings
 
-        if not financial_distribution_enabled():
+        if not financial_generation_distribution_enabled():
             raise ValueError("Financial distribution permission is disabled.")
 
         if warnings(report):

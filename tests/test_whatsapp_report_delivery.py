@@ -307,3 +307,332 @@ def test_v2_claim_requires_internal_token(preparation, monkeypatch):
         api.claim_account_delivery(PREP_ID, api.DeliveryClaimRequest(groupId=REPORT_ID, ticket='a'*64), '')
     assert error.value.status_code == 401
     assert not preparation[1].db_path.exists()
+
+
+def enable_v2_financial_fixture(preparation, monkeypatch):
+    setup, config, calls = preparation
+
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_REVIEW_ENABLED", "true"
+    )
+    monkeypatch.setenv(
+        "INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED", "true"
+    )
+    monkeypatch.setenv(
+        "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "false"
+    )
+
+    setup[1].update({
+        "status": "COMPLETED",
+        "financial_review_only": False,
+        "financial_distribution_approved": True,
+        "confirmation_required": True,
+        "financial_basis":
+            "VAT_EXCLUSIVE_PROVISIONAL_BILL_POLICY",
+    })
+
+    return setup, config, calls
+
+
+def test_v2_approved_financial_report_preparation(
+    preparation, monkeypatch
+):
+    setup, config, calls = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "false"
+    )
+
+    result = api.prepare_account_report(
+        PREP_ID, request()
+    )
+
+    assert result["preparation_status"] == "READY_FOR_REVIEW"
+    assert result["delivery_enabled"] is False
+    assert result["actual_sent"] is False
+
+    assert not setup[0]
+    assert not config.db_path.exists()
+    assert calls
+
+
+def test_v2_approved_financial_simulated_delivery(
+    preparation, monkeypatch
+):
+    from src.account_delivery_tickets import claim_ticket
+
+    setup, config, _ = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+
+    calls = []
+
+    def simulated_transport(**kwargs):
+        calls.append(kwargs)
+
+        claim = claim_ticket(
+            config,
+            account_id=kwargs["id"],
+            group_id=kwargs["groupId"],
+            ticket=kwargs["ticket"],
+        )
+
+        assert claim
+        assert claim["png"] == PNG
+
+        return {
+            "id": kwargs["id"],
+            "groupId": kwargs["groupId"],
+            "status": "SENT",
+            "actualSent": True,
+            "messageId": "fictional-financial-receipt",
+        }
+
+    monkeypatch.setattr(
+        api, "send_delivery_ticket", simulated_transport
+    )
+
+    first = api.send_account_report(
+        PREP_ID, request()
+    )
+
+    assert first["delivery_status"] == "SENT"
+    assert first["actual_sent"] is True
+
+    second = api.send_account_report(
+        PREP_ID, request()
+    )
+
+    assert second["delivery_status"] == "ALREADY_SENT"
+    assert second["actual_sent"] is False
+
+    assert len(calls) == 1
+    assert not setup[0]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED", "false"),
+    ("INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED", "invalid"),
+    ("INFINITE_FINANCIAL_DISTRIBUTION_ENABLED", "true"),
+    ("INFINITE_TRUSTED_WORKSTATION_MODE", "false"),
+])
+def test_v2_financial_permission_rejected_before_transport(
+    preparation, monkeypatch, key, value
+):
+    setup, config, calls = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+    monkeypatch.setenv(key, value)
+
+    def forbidden_transport(**kwargs):
+        pytest.fail("Unauthorized transport invocation")
+
+    monkeypatch.setattr(
+        api, "send_delivery_ticket", forbidden_transport
+    )
+
+    with pytest.raises(HTTPException) as error:
+        api.send_account_report(
+            PREP_ID, request()
+        )
+
+    assert error.value.status_code == 403
+    assert not calls
+    assert not setup[0]
+    assert not config.db_path.exists()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("financial_review_only", True),
+    ("financial_distribution_approved", False),
+    ("confirmation_required", False),
+    ("financial_basis", "INVALID"),
+])
+def test_v2_financial_manifest_rejected_before_transport(
+    preparation, monkeypatch, key, value
+):
+    setup, config, calls = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    setup[1][key] = value
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+
+    def forbidden_transport(**kwargs):
+        pytest.fail("Unauthorized transport invocation")
+
+    monkeypatch.setattr(
+        api, "send_delivery_ticket", forbidden_transport
+    )
+
+    with pytest.raises(HTTPException) as error:
+        api.send_account_report(
+            PREP_ID, request()
+        )
+
+    assert error.value.status_code == 403
+    assert not calls
+    assert not setup[0]
+    assert not config.db_path.exists()
+
+
+def test_v2_financial_uncertain_delivery_no_retry(
+    preparation, monkeypatch
+):
+    from src.account_delivery_tickets import claim_ticket
+
+    _, config, _ = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+
+    calls = []
+
+    def uncertain_transport(**kwargs):
+        calls.append(kwargs)
+
+        claim = claim_ticket(
+            config,
+            account_id=kwargs["id"],
+            group_id=kwargs["groupId"],
+            ticket=kwargs["ticket"],
+        )
+
+        assert claim
+        raise RuntimeError("Simulated transport interruption")
+
+    monkeypatch.setattr(
+        api, "send_delivery_ticket", uncertain_transport
+    )
+
+    first = api.send_account_report(
+        PREP_ID, request()
+    )
+
+    second = api.send_account_report(
+        PREP_ID, request()
+    )
+
+    assert first["delivery_status"] == "REVIEW_REQUIRED"
+    assert second["delivery_status"] == "REVIEW_REQUIRED"
+
+    assert first["actual_sent"] is False
+    assert second["actual_sent"] is False
+    assert len(calls) == 1
+
+
+def test_v2_financial_revoked_after_preparation(
+    preparation, monkeypatch
+):
+    setup, config, calls = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+
+    prepared = api.prepare_account_report(
+        PREP_ID, request()
+    )
+
+    assert prepared["preparation_status"] == "READY_FOR_REVIEW"
+    assert prepared["actual_sent"] is False
+
+    monkeypatch.setenv(
+        "INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED",
+        "false",
+    )
+
+    def forbidden_transport(**kwargs):
+        pytest.fail("Revoked financial permission reached transport")
+
+    monkeypatch.setattr(
+        api, "send_delivery_ticket", forbidden_transport
+    )
+
+    calls.clear()
+
+    with pytest.raises(HTTPException) as error:
+        api.send_account_report(PREP_ID, request())
+
+    assert error.value.status_code == 403
+    assert not calls
+    assert not setup[0]
+    assert not config.db_path.exists()
+
+
+def test_v2_financial_revoked_during_authorization(
+    preparation, monkeypatch
+):
+    setup, config, _ = enable_v2_financial_fixture(
+        preparation, monkeypatch
+    )
+
+    monkeypatch.setenv(
+        "WHATSAPP_V2_REPORT_DELIVERY_ENABLED", "true"
+    )
+
+    original_dispatch = api.dispatch_verified_report
+
+    authorization_calls = []
+    transport_calls = []
+
+    def wrapped_dispatch(*args, **kwargs):
+        original_authorize = kwargs["authorize"]
+
+        def revoked_authorize():
+            authorization_calls.append(True)
+
+            monkeypatch.setenv(
+                "INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED",
+                "false",
+            )
+
+            return original_authorize()
+
+        kwargs["authorize"] = revoked_authorize
+
+        return original_dispatch(*args, **kwargs)
+
+    def forbidden_transport(**kwargs):
+        transport_calls.append(True)
+        pytest.fail("Revoked financial authorization reached transport")
+
+    monkeypatch.setattr(
+        api,
+        "dispatch_verified_report",
+        wrapped_dispatch,
+    )
+
+    monkeypatch.setattr(
+        api,
+        "send_delivery_ticket",
+        forbidden_transport,
+    )
+
+    result = api.send_account_report(
+        PREP_ID, request()
+    )
+
+    assert authorization_calls
+    assert result["delivery_status"] == "REVIEW_REQUIRED"
+    assert result["actual_sent"] is False
+    assert not transport_calls
+    assert not setup[0]

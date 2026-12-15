@@ -22,6 +22,7 @@ const token = randomBytes(32).toString('hex');
 const internal = randomBytes(32).toString('hex');
 const label = 'Fictional integration account';
 const flags = ['WHATSAPP_GATEWAY_ENABLED', 'WHATSAPP_DEV_SEND_ENABLED', 'WHATSAPP_REPORT_SEND_ENABLED', 'WHATSAPP_DASHBOARD_TEST_SEND_ENABLED', 'INFINITE_FINANCIAL_DISTRIBUTION_ENABLED', 'INFINITE_LOCAL_REPORTING_ENABLED', 'INFINITE_IMPORT_DEV_ENABLED', 'INFINITE_IMPORT_CONFIRM_ENABLED', 'INFINITE_IMPORT_EXECUTION_ENABLED', 'INFINITE_IMPORT_UI_EXECUTION_ENABLED', 'INFINITE_FINANCIAL_REVIEW_ENABLED'];
+const financialChain = process.env.IBV_TEST_FINANCIAL_CHAIN === 'true';
 const env = { ...process.env };
 for (const key of Object.keys(env)) {
   if (/^(INFINITE_|WHATSAPP_|NEXT_PUBLIC_|NODE_OPTIONS$|PYTHONPATH$|PYTHONHOME$)/i.test(key)) delete env[key];
@@ -29,6 +30,8 @@ for (const key of Object.keys(env)) {
 Object.assign(env, Object.fromEntries(flags.map(key => [key, 'false'])), {
   NODE_ENV: 'production', NEXT_TELEMETRY_DISABLED: '1',
   INFINITE_LOCAL_REPORTING_ENABLED: 'true',
+  INFINITE_FINANCIAL_REVIEW_ENABLED: financialChain ? 'true' : 'false',
+  INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED: financialChain ? 'true' : 'false',
   WHATSAPP_V2_REPORT_DELIVERY_ENABLED: 'true',
   INFINITE_API_BASE_URL: backend, INFINITE_RUNTIME_PROFILE: 'local',
   INFINITE_REPORT_API_TOKEN: token, INFINITE_TRUSTED_WORKSTATION_MODE: 'true',
@@ -191,6 +194,17 @@ config = replace(api.WhatsAppGatewayConfig.from_env(), db_path=Path(sys.argv[1])
 api.WhatsAppGatewayConfig = type("FixtureConfig", (), {"from_env": staticmethod(lambda: config)})
 png = b"\x89PNG\r\n\x1a\nfictional archive"
 manifest = {"status": "COMPLETED", "completed_at_utc": api.utc_now().isoformat()}
+import os
+if os.environ.get("INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED") == "true":
+    manifest.update({
+        "financial_review_only": False,
+        "financial_distribution_approved": True,
+        "confirmation_required": True,
+        "financial_basis": "VAT_EXCLUSIVE_PROVISIONAL_BILL_POLICY",
+    })
+    assert api.v2_financial_batch_distribution_allowed(manifest)
+else:
+    assert os.environ.get("INFINITE_FINANCIAL_REVIEW_ENABLED") == "false"
 api.get_report_context = lambda report_date: (None, manifest, {"batch_id": "fictional-batch", "run_id": 123})
 api.get_report_file = lambda *args: {"batch_id": "fictional-batch", "content": png, "sha256": hashlib.sha256(png).hexdigest()}
 def deny_dispatch(**kwargs):

@@ -62,6 +62,56 @@ def configure_whatsapp_environment(environment):
     valid = lambda value: isinstance(value, str) and bool(re.fullmatch(r"[0-9]+(?:-[0-9]+)?@g\.us", value))
     if (report_id and not valid(report_id)) or (test_id and not valid(test_id)) or (report_id and report_id == test_id):
         raise RuntimeError("Invalid local WhatsApp destination configuration.")
+    mode = environment.get("WHATSAPP_V2_ACCOUNT_MODE", "false")
+    if mode not in ("true", "false"):
+        raise RuntimeError("Invalid WhatsApp account mode.")
+
+    # Runtime approval must never be inherited from saved settings.
+    environment["WHATSAPP_V2_REPORT_DELIVERY_ENABLED"] = "false"
+    environment["INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED"] = "false"
+
+    if mode == "true":
+        environment.update({
+            "INFINITE_FINANCIAL_DISTRIBUTION_ENABLED": "false",
+            "WHATSAPP_GATEWAY_ENABLED": "false",
+            "WHATSAPP_DEV_SEND_ENABLED": "false",
+            "WHATSAPP_REPORT_SEND_ENABLED": "false",
+            "WHATSAPP_DASHBOARD_TEST_SEND_ENABLED": "false",
+        })
+
+        enabled = False
+        if (
+            environment.get("INFINITE_LOCAL_REPORTING_ENABLED") == "true"
+            and environment.get("INFINITE_TRUSTED_WORKSTATION_MODE") == "true"
+            and environment.get("INFINITE_RUNTIME_PROFILE", "local") == "local"
+        ):
+            enabled = ctypes.windll.user32.MessageBoxW(
+                None,
+                "Enable manual V2 WhatsApp report delivery for this session?\n\n"
+                "Choose Yes only if authorized by the company. "
+                "Every report still requires manual source and recipient approval. "
+                "Choose No for connection-only mode. No report is sent automatically.",
+                "Infinite BI - V2 WhatsApp delivery",
+                0x24 | 0x100,
+            ) == 6
+
+        environment.update({
+            "WHATSAPP_ALLOWED_TEST_GROUPS": test_id,
+            "WHATSAPP_ALLOWED_REPORT_GROUPS": report_id,
+            "WHATSAPP_INTERNAL_API_TOKEN": secrets.token_hex(32),
+            "WHATSAPP_SERVICE_URL": WHATSAPP_URL,
+            "WHATSAPP_VISIBLE_BROWSER": "true",
+            "WHATSAPP_TEST_REPORT_ONLY": "false",
+            "WHATSAPP_V2_REPORT_DELIVERY_ENABLED":
+                "true" if enabled else "false",
+            "INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED":
+                "true" if enabled and environment.get(
+                    "INFINITE_FINANCIAL_REVIEW_ENABLED"
+                ) == "true" else "false",
+        })
+        return environment
+
+    # Existing legacy operator approval flow.
     enabled = False
     if report_id and environment.get("INFINITE_LOCAL_REPORTING_ENABLED") == "true" and environment.get("INFINITE_TRUSTED_WORKSTATION_MODE") == "true":
         enabled = ctypes.windll.user32.MessageBoxW(
@@ -180,6 +230,10 @@ def load_environment():
     environment = os.environ.copy()
 
     environment.update(settings)
+
+    # V2 delivery requires fresh launcher operator approval.
+    environment["WHATSAPP_V2_REPORT_DELIVERY_ENABLED"] = "false"
+    environment["INFINITE_V2_FINANCIAL_DISTRIBUTION_ENABLED"] = "false"
 
     # Financial distribution requires explicit runtime opt-in.
     environment["INFINITE_FINANCIAL_DISTRIBUTION_ENABLED"] = (

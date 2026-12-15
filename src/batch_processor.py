@@ -30,7 +30,7 @@ from src.database import (
 )
 
 from src.mapping import CONFIG_PATH
-from src.financial_distribution import financial_distribution_enabled
+from src.financial_distribution import financial_generation_distribution_enabled
 from src.excel_report import generate_reports
 from src.image_report import generate_image
 from src.financial_review_integration import (
@@ -139,7 +139,7 @@ def process_batch(
 
     distribution_approved = (
         financial_review
-        and financial_distribution_enabled()
+        and financial_generation_distribution_enabled()
         and require_confirmation is True
         and expected_daily_history is not None
         and expected_daily_history.get(
